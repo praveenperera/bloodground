@@ -1,0 +1,64 @@
+/// One packed certificate row
+namespace zeckendorf
+
+/// A mask of the low `width` bits
+pub fn low_bits(width: u64) -> u64 {
+    if width == 0 { 0 } else { std.u64.MAX >> (64 - width) }
+}
+
+/// The labels of every word of one length. A set bit means the player to move loses
+pub struct Row {
+    // two spare words let a 64-bit window start at any rank and one past the end
+    priv words: Vec<Atomic<u64>>
+    priv count: u64
+}
+
+pub fn Row.zeroed(count: u64) -> Row {
+    Row { words: Vec.zeroed_atomic_u64((count + 63) / 64 + 2), count }
+}
+
+/// The number of 64-bit words the certificate stores for this row
+pub fn Row.word_count(r: Row) -> u64 { (r.count + 63) / 64 }
+
+priv fn Row.cells(r: Row) -> [Atomic<u64>] from { r } { r.words.view_of() }
+
+/// One stored word, with rank zero in the low bit of word zero
+pub fn Row.word(r: Row, index: u64) -> u64 {
+    let cells = r.cells()
+    cells[index].load(.Relaxed)
+}
+
+/// The 64 labels from `rank` on. Bits past the row are zero
+@inline
+pub fn Row.window(r: Row, rank: u64) -> u64 {
+    let cells = r.cells()
+    let word = rank >> 6
+    let bit = rank & 63
+    let low = cells[word].load(.Relaxed) >> bit
+    if bit == 0 { low } else { low | (cells[word + 1].load(.Relaxed) << (64 - bit)) }
+}
+
+/// Whether the player to move loses at `rank`
+pub fn Row.loses(r: Row, rank: u64) -> bool {
+    assert rank < r.count
+    r.window(rank) & 1 == 1
+}
+
+/// Adds the losses in `bits` from `rank` on. Workers may share a word, never a label
+@inline
+pub fn Row.mark(r: Row, rank: u64, bits: u64) {
+    let cells = r.cells()
+    let word = rank >> 6
+    let bit = rank & 63
+    let _ = cells[word].fetch_or(bits << bit, .Relaxed)
+    if bit != 0 {
+        let _ = cells[word + 1].fetch_or(bits >> (64 - bit), .Relaxed)
+    }
+}
+
+/// How many labels are losses
+pub fn Row.losses(r: Row) -> u64 {
+    let total: u64 = 0
+    for i in 0..r.word_count() { total += r.word(i).popcount() }
+    total
+}

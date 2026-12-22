@@ -1,0 +1,74 @@
+/// Bit tables that label up to 64 words with a shared prefix at once
+namespace zeckendorf
+
+/// The largest block a tail table covers
+pub const TAIL_WIDTH: u64 = 64
+
+/// Every move inside one block of words that share a prefix, turned around: for each target, the
+/// words that can move to it
+pub struct Tail {
+    width: u64
+    shorter_width: u64
+    same: [u64; 64]
+    merged: [u64; 64]
+}
+
+/// Whether a block of words with this sum and length fits a tail table
+pub fn Tail.fits(counts: Counts, sum: u64, length: u64) -> bool {
+    counts.words(sum, length) <= TAIL_WIDTH && counts.words(sum, length - 1) <= TAIL_WIDTH
+}
+
+pub fn Tail.new(counts: Counts, sum: u64, length: u64) -> Tail {
+    let tail = Tail {
+        width: counts.words(sum, length)
+        shorter_width: counts.words(sum, length - 1)
+        same: [0; 64]
+        merged: [0; 64]
+    }
+    for rank in 0..tail.width {
+        let word = counts.word(sum, length, rank)
+        assert counts.rank(sum, word) == rank
+        let source: u64 = 1u64 << rank
+        for i in 0..length - 1 {
+            match exchange(word[i], word[i + 1]) {
+                .None => {}
+                .Some(.Merge(part)) => {
+                    let target: Vec<Part> = [word[j] for j in 0..length if j != i + 1]
+                    target[i] = part
+                    let to = counts.rank(sum, target)
+                    tail.merged[to] = tail.merged[to] | source
+                }
+                .Some(.Replace(left, right)) => {
+                    let target = word.clone()
+                    target[i] = left
+                    target[i + 1] = right
+                    let to = counts.rank(sum, target)
+                    assert to < rank
+                    tail.same[to] = tail.same[to] | source
+                }
+            }
+        }
+    }
+    tail
+}
+
+/// Labels the block. `open` holds the words no earlier move already wins, and `shorter` the losses
+/// among the words one part shorter
+@inline
+pub fn Tail.losses(t: Tail, open: u64, shorter: u64) -> u64 {
+    let left = open
+    let targets = shorter
+    while targets != 0 {
+        left &= ~t.merged[targets.trailing_zeros()]
+        targets &= targets - 1
+    }
+    // every move here lowers the rank, so the lowest open word has no losing target left
+    let losing: u64 = 0
+    while left != 0 {
+        let rank = left.trailing_zeros()
+        losing |= 1u64 << rank
+        left &= left - 1
+        left &= ~t.same[rank]
+    }
+    losing
+}

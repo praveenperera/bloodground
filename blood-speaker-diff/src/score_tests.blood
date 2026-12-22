@@ -1,0 +1,119 @@
+namespace speaker_diff
+
+const GRID: u64 = 24
+
+/// The best total weight over every one-to-one choice, by trying them all.
+priv fn best_by_search(weights: Vec<Vec<i64>>, row: u64, columns: u64, mut used: Vec<bool>) -> i64 {
+    if row == weights.len() { return 0 }
+    let best = best_by_search(weights, row + 1, columns, mut used)
+    for column in 0..columns {
+        if used[column] { continue }
+        used[column] = true
+        let total = weights[row][column] + best_by_search(weights, row + 1, columns, mut used)
+        used[column] = false
+        if total > best { best = total }
+    }
+    best
+}
+
+priv fn random_speakers(mut rng: std.rand.Rng, side: str) -> Vec<Speaker> {
+    let speakers: Vec<Speaker> = []
+    for i in 0..rng.below(5) {
+        let spans: Vec<Span> = []
+        for _ in 0..1 + rng.below(4) {
+            let start = rng.below(GRID - 1)
+            let end = start + 1 + rng.below(GRID - start - 1)
+            spans.push(Span { start: Nanos(start), end: Nanos(end) })
+        }
+        let (merged, _) = merge_spans(move spans)
+        speakers.push(Speaker { label: "$side$i", spans: merged })
+    }
+    speakers
+}
+
+priv fn talking_at(speakers: Vec<Speaker>, tick: u64) -> Vec<u64> {
+    let active: Vec<u64> = []
+    for i in 0..speakers.len() {
+        for span in speakers[i].spans {
+            if span.start <= tick && tick < span.end { active.push(i) }
+        }
+    }
+    active
+}
+
+test "the mapping is optimal on random matrices" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..60 {
+        let rows = rng.below(6)
+        let columns = rng.below(6)
+        let weights: Vec<Vec<i64>> = [[rng.below(7).to_i64() for _ in 0..columns] for _ in 0..rows]
+        let used: Vec<bool> = [false for _ in 0..columns]
+        let chosen = best_pairs(weights, columns)
+        let total: i64 = 0
+        let taken: Vec<u64> = []
+        for row in 0..rows {
+            if chosen[row] is .Some(column) {
+                assert !taken.contains(column) && weights[row][column] > 0
+                taken.push(column)
+                total += weights[row][column]
+            }
+        }
+        assert chosen.len() == rows
+        assert total == best_by_search(weights, 0, columns, mut used)
+    }
+}
+
+test "scores match a tick by tick count on random timelines" (seed: u64) {
+    let rng = std.rand.seeded(seed + 1_000)
+    for _ in 0..40 {
+        let reference = random_speakers(mut rng, "r")
+        let hypothesis = random_speakers(mut rng, "h")
+        let weights: Vec<Vec<i64>> = [[0 for _ in 0..hypothesis.len()] for _ in 0..reference.len()]
+        let said: u64 = 0
+        let heard: u64 = 0
+        let missed: u64 = 0
+        let false_alarm: u64 = 0
+        let paired: u64 = 0
+        for tick in 0..GRID {
+            let a = talking_at(reference, tick)
+            let b = talking_at(hypothesis, tick)
+            for r in a { for h in b { weights[r][h] += 1 } }
+            said += a.len()
+            heard += b.len()
+            if a.len() > b.len() { missed += a.len() - b.len() } else { false_alarm += b.len() - a.len() }
+            paired += std.num.min(a.len(), b.len())
+        }
+        let used: Vec<bool> = [false for _ in 0..hypothesis.len()]
+        let correct = best_by_search(weights, 0, hypothesis.len(), mut used).to_u64()
+
+        let result = score(reference, hypothesis)
+        assert result.tally == Tally {
+            reference_ns: said, hypothesis_ns: heard, correct_ns: correct, missed_ns: missed,
+            false_alarm_ns: false_alarm, confusion_ns: paired - correct,
+        }
+
+        // the intervals must carry the whole error, name the right speakers and stay in order
+        let listed: u64 = 0
+        let last_end: Nanos = 0
+        for d in result.discrepancies {
+            assert d.start >= last_end && d.start < d.end
+            for tick in d.start..d.end {
+                assert talking_at(reference, tick) == d.reference
+                assert talking_at(hypothesis, tick) == d.hypothesis
+            }
+            listed += (d.missed + d.false_alarm + d.confused) * (d.end - d.start)
+            last_end = d.end
+        }
+        assert listed == result.tally.errors_ns()
+    }
+}
+
+test "an undefined DER is not reported as zero" {
+    let speech: Vec<Speaker> = [Speaker { label: "a", spans: [Span { start: 0, end: 5 }] }]
+    let nothing: Vec<Speaker> = []
+    assert score(nothing, nothing).tally.der() == .None
+    let extra = score(nothing, speech).tally
+    assert extra.false_alarm_ns == 5 && extra.der() == .None
+    let lost = score(speech, nothing).tally
+    assert lost.missed_ns == 5 && lost.der() == .Some(1.0)
+}

@@ -1,0 +1,13 @@
+/// The published certificate at 26
+namespace zeckendorf
+
+test "weight 26 reproduces the published certificate digest" {
+    provide { std.tasks.PoolTasks } {
+        let (outcome, bytes) = play(26, .Parallel { min_row: 100_000 }, .Sample)?
+        assert outcome.line() == "n=26 winner=1 states=9315811 losses=1540376 openings=[2, 7] sampled=19193\n"
+        assert bytes.len() == 1_164_592
+        let hash = std.crypto.Sha256.new()
+        hash.update(bytes)
+        assert std.enc.hex_32(hash.finish()) == "d4ab51984b29e5a989ee1a4e3393ae7ad944d1bf796e83e5ce6b66d78343ac45"
+    }
+}

@@ -1,0 +1,7 @@
+;; synthetic hand cases, worked through in the README
+SPEAKER meeting 1 0.000 10.000 <NA> <NA> alice <NA> <NA>
+SPEAKER meeting 1 8.000 6.000 <NA> <NA> bob <NA> <NA>
+SPEAKER meeting 1 20.000 2.000 <NA> <NA> alice <NA> <NA>
+SPEAKER meeting 1 30.000 2.000 <NA> <NA> alice <NA> <NA>
+SPEAKER call 1 0.000 9.000 <NA> <NA> A <NA> <NA>
+SPEAKER call 1 10.000 4.000 <NA> <NA> B <NA> <NA>

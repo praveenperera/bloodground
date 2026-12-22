@@ -1,0 +1,192 @@
+namespace speaker_diff
+
+/// Most distinct speakers accepted in one recording, which bounds the mapping matrix.
+pub const MAX_SPEAKERS: u64 = 1_000
+
+/// Most speech accepted in one file, summed over turns.
+///
+/// Keeps every total and every mapping weight inside `i64`.
+pub const MAX_SPEECH_NS: u64 = 1_000_000_000_000_000_000
+
+/// A stretch of speech, `start < end`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: Nanos
+    pub end: Nanos
+}
+
+/// One speaker's speech as sorted spans that never overlap or touch.
+pub struct Speaker {
+    pub label: str
+    pub spans: Vec<Span>
+}
+
+/// All speech in one recording, speakers sorted by label.
+pub struct Recording {
+    pub id: str
+    pub channel: str
+    pub speakers: Vec<Speaker>
+    /// Time where a speaker's own turns overlapped and was counted once
+    pub self_overlap_ns: u64
+}
+
+/// The first line of a file that is not valid RTTM.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub line: u64
+    pub reason: str
+}
+
+priv struct Turn {
+    recording: str
+    channel: str
+    speaker: str
+    start: Nanos
+    end: Nanos
+}
+
+priv struct Draft {
+    recording: Recording
+    labels: Map<str, u64>
+}
+
+/// RTTM record types that carry no speaker turn.
+const OTHER_TYPES: [str; 12] = [
+    "SPKR-INFO", "SEGMENT", "NOSCORE", "NO_RT_METADATA", "LEXEME", "NON-LEX", "NON-SPEECH", "FILLER", "EDIT", "SU", "IP", "CB",
+]
+
+/// Reads every recording in an RTTM file, in order of first appearance.
+///
+/// `SPEAKER` lines need a valid type, recording, channel, start, duration and label. Blank lines,
+/// `;;` comments and the other NIST record types are skipped. Anything else is an error, so a file
+/// in another format can't pass as silence.
+pub fn parse_rttm(text: str) -> Vec<Recording> fails { ParseError } {
+    let drafts: Vec<Draft> = []
+    let ids: Map<str, u64> = Map.new()
+    let speech: u64 = 0
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        let .Some(turn) = parse_line(raw, line)? else { continue }
+        speech += turn.end - turn.start
+        if speech > MAX_SPEECH_NS { fail ParseError { line, reason: "the file has too much speech in total" } }
+        let slot = match ids.get_cloned(turn.recording) {
+            .Some(found) => found,
+            .None => {
+                ids.insert(turn.recording.clone(), drafts.len())
+                drafts.push(Draft {
+                    recording: Recording {
+                        id: turn.recording.clone(),
+                        channel: turn.channel.clone(),
+                        speakers: [],
+                        self_overlap_ns: 0,
+                    },
+                    labels: Map.new(),
+                })
+                drafts.len() - 1
+            },
+        }
+        add_turn(mut drafts[slot], turn, line)?
+    }
+    let recordings: Vec<Recording> = []
+    for draft in move drafts { recordings.push(finish(move draft.recording)) }
+    recordings
+}
+
+priv fn parse_line(raw: str, line: u64) -> Option<Turn> fails { ParseError } {
+    let fields = std.text.split_whitespace(raw)
+    if fields.is_empty() || fields[0].starts_with(";;") { return .None }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if (c < ' ' && !std.text.is_ascii_space(c)) || c == 0x7f {
+            fail ParseError { line, reason: "contains a control character" }
+        }
+    }
+    if is_other_type(fields[0]) { return .None }
+    if fields[0] != "SPEAKER" { fail ParseError { line, reason: "unknown record type '${fields[0]}'" } }
+    if fields.len() < 8 || fields.len() > 10 {
+        fail ParseError { line, reason: "SPEAKER needs 8 to 10 fields, found ${fields.len()}" }
+    }
+    if fields[1] == "<NA>" { fail ParseError { line, reason: "the recording ID is <NA>" } }
+    if fields[7] == "<NA>" { fail ParseError { line, reason: "the speaker label is <NA>" } }
+    let start = time_field("start", fields[3], line)?
+    let duration = time_field("duration", fields[4], line)?
+    let .Some(end) = Nanos.check(start + duration) else {
+        fail ParseError { line, reason: "the turn ends after $MAX_SECONDS seconds" }
+    }
+    .Some(Turn { recording: fields[1].clone(), channel: fields[2].clone(), speaker: fields[7].clone(), start, end })
+}
+
+priv fn is_other_type(name: str) -> bool {
+    for other in OTHER_TYPES {
+        if name == other { return true }
+    }
+    false
+}
+
+priv fn time_field(name: str, text: str, line: u64) -> Nanos fails { ParseError } {
+    parse_seconds(text) catch {
+        TimeError.NotDecimal => fail ParseError { line, reason: "$name '$text' is not a plain, non-negative decimal number" },
+        TimeError.TooPrecise => fail ParseError { line, reason: "$name '$text' is finer than 1 ns, round it to 9 decimals" },
+        TimeError.TooLarge => fail ParseError { line, reason: "$name '$text' is above $MAX_SECONDS seconds" },
+    }
+}
+
+priv fn add_turn(mut draft: Draft, turn: Turn, line: u64) fails { ParseError } {
+    if draft.recording.channel != turn.channel {
+        fail ParseError {
+            line,
+            reason: "recording '${turn.recording}' uses channels '${draft.recording.channel}' and '${turn.channel}', give each channel its own recording ID",
+        }
+    }
+    // an empty turn holds no speech, so it must not add a speaker either
+    if turn.start == turn.end { return }
+    let slot = match draft.labels.get_cloned(turn.speaker) {
+        .Some(found) => found,
+        .None => {
+            let next = draft.recording.speakers.len()
+            if next == MAX_SPEAKERS {
+                fail ParseError { line, reason: "recording '${turn.recording}' has more than $MAX_SPEAKERS speakers" }
+            }
+            draft.labels.insert(turn.speaker.clone(), next)
+            draft.recording.speakers.push(Speaker { label: turn.speaker.clone(), spans: [] })
+            next
+        },
+    }
+    draft.recording.speakers[slot].spans.push(Span { start: turn.start, end: turn.end })
+}
+
+priv fn finish(move recording: Recording) -> Recording {
+    for speaker in mut recording.speakers {
+        let (spans, overlap) = merge_spans(std.mem.take(mut speaker.spans))
+        speaker.spans = move spans
+        recording.self_overlap_ns += overlap
+    }
+    recording.speakers.sort_by { a, b => a.label.cmp(b.label) }
+    recording
+}
+
+/// Joins spans that overlap or touch, and returns how long two or more of them were running.
+priv fn merge_spans(move spans: Vec<Span>) -> (Vec<Span>, u64) {
+    spans.sort_by { a, b => time_order(a.start, b.start) }
+    let merged: Vec<Span> = []
+    let overlap: u64 = 0
+    // everything up to here that ran twice is already in `overlap`
+    let counted: Nanos = 0
+    for span in spans {
+        let count = merged.len()
+        if count == 0 || span.start > merged[count - 1].end {
+            merged.push(span)
+            continue
+        }
+        let last = merged[count - 1].end
+        let covered: Nanos = if span.end < last { span.end } else { last }
+        let from: Nanos = if counted > span.start { counted } else { span.start }
+        if covered > from {
+            overlap += covered - from
+            counted = covered
+        }
+        if span.end > last { merged[count - 1].end = span.end }
+    }
+    (merged, overlap)
+}

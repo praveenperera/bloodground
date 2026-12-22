@@ -1,0 +1,60 @@
+/// The command line.
+namespace blood_graph_audit
+
+/// Check whether a view or symmetry reduction hides behavior in a finite JSON graph.
+@derive(cli.Command)
+@cli.Command(after_help: "Exit status: 0 sound within bound, 1 unsafe, 2 could not audit, 3 incomplete")
+priv struct Cli {
+    @cli.Command(positional: true, value_name: "INPUT", help: "JSON graph, or - for standard input")
+    priv input: str
+    @cli.Command(value_name: "N", help: "Stop after reaching N states")
+    priv cap: Option<u64>
+}
+
+priv const FAILED: u8 = 2
+
+pub fn Status.exit_code(status: Status) -> u8 {
+    match status {
+        .SoundWithinBound => 0,
+        .Unsafe => 1,
+        .Incomplete => 3,
+    }
+}
+
+priv fn read_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path == "-" { return std.sys.Stdio.read_all_bytes(std.u64.MAX)? }
+    std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+}
+
+priv fn audit_file(options: Cli) -> Status needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let bytes = read_input(options.input)?
+    let system = System.parse(bytes)?
+    let report = system.audit(options.cap)
+    std.sys.Stdio.write_out(report.to_json(system))?
+    report.status()
+}
+
+/// Runs one command line and returns the exit status.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options: Cli = try { cli.parse_versioned<Cli>("blood-graph-audit", "0.1.0", args)? } catch {
+        usage => return cli.report(move usage),
+    }
+    try { audit_file(options)?.exit_code() } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("blood-graph-audit: ${std.sys.IoError { kind, path }}")
+            FAILED
+        }
+        problem => {
+            std.sys.Stdio.eprintln("blood-graph-audit: ${options.input}: ${problem.message()}")
+            FAILED
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        // a closed pipe must surface as a failed write, never as a signal death
+        std.sys.Process.ignore_sigpipe()
+        run(std.os.args())
+    }
+}

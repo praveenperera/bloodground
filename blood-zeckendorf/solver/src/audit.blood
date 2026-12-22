@@ -1,0 +1,130 @@
+/// A second reading of the rules that spot-checks finished rows. It works on part values, builds
+/// each target as a full list and ranks it from its own counts, sharing no move or rank code with
+/// the solver
+namespace zeckendorf
+
+/// The most labels a sample checks in one row
+pub const SAMPLE: u64 = 1024
+
+/// How much of each row to check
+@derive(Copy, Eq)
+pub enum Scope { Sample, All }
+
+/// A label that disagrees with the rules
+@derive(Copy, Eq)
+pub struct WrongLabel {
+    length: u64
+    rank: u64
+}
+
+pub struct Audit {
+    priv weight: u64
+    priv parts: Vec<u64>
+    /// Word counts by length, then by sum
+    priv ways: Vec<Vec<u64>>
+}
+
+pub fn Audit.new(weight: Weight) -> Audit {
+    let parts: Vec<u64> = [1, 2]
+    while parts[parts.len() - 1] <= weight {
+        let i = parts.len()
+        parts.push(parts[i - 2] + parts[i - 1])
+    }
+    let ways: Vec<Vec<u64>> = [[0 for _ in 0..=weight] for _ in 0..=weight]
+    ways[0][0] = 1
+    for length in 1..=weight {
+        for sum in length..=weight {
+            for part in parts {
+                if part > sum { break }
+                ways[length][sum] = ways[length][sum] + ways[length - 1][sum - part]
+            }
+        }
+    }
+    Audit { weight, parts, ways }
+}
+
+/// The number of words with `length` parts
+pub fn Audit.count(a: Audit, length: u64) -> u64 { a.ways[length][a.weight] }
+
+priv fn Audit.word(a: Audit, length: u64, rank: u64) -> Vec<u64> {
+    let sum = a.weight
+    let skip = rank
+    let word: Vec<u64> = []
+    for i in 0..length {
+        for part in a.parts {
+            let count = if part > sum { 0 } else { a.ways[length - i - 1][sum - part] }
+            if skip < count {
+                word.push(part)
+                sum -= part
+                break
+            }
+            skip -= count
+        }
+    }
+    assert word.len() == length && sum == 0 && skip == 0
+    word
+}
+
+/// The rank of `word` among the words of its length
+pub fn Audit.rank(a: Audit, word: Vec<u64>) -> u64 {
+    let sum = a.weight
+    let rank: u64 = 0
+    for i in 0..word.len() {
+        for part in a.parts {
+            if part >= word[i] { break }
+            rank += a.ways[word.len() - i - 1][sum - part]
+        }
+        sum -= word[i]
+    }
+    assert sum == 0
+    rank
+}
+
+/// Every word one move away from `word`
+priv fn Audit.moves(a: Audit, word: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in 0..word.len() - 1 {
+        let (left, right) = (word[i], word[i + 1])
+        let next = word.clone()
+        if left > right {
+            next[i] = right
+            next[i + 1] = left
+        } else if a.parts.contains(left + right) {
+            next = [word[j] for j in 0..word.len() if j != i + 1]
+            next[i] = left + right
+        } else if left == right {
+            let high = left
+            for part in a.parts {
+                if part > left { high = part; break }
+            }
+            next[i] = 2 * left - high
+            next[i + 1] = high
+        } else {
+            continue
+        }
+        out.push(move next)
+    }
+    out
+}
+
+/// Checks that a word loses exactly when none of its moves reaches a losing word. Returns how many
+/// labels it checked
+pub fn Audit.check(a: Audit, length: u64, shorter: Row, current: Row, scope: Scope) -> u64 fails { WrongLabel } {
+    let count = a.count(length)
+    let checks = match scope {
+        .All => count
+        .Sample => std.num.min(count, SAMPLE)
+    }
+    for i in 0..checks {
+        let rank = i * count / checks
+        let wins = false
+        for target in a.moves(a.word(length, rank)) {
+            let to = a.rank(target)
+            // binding either row to one name would copy it, so each arm reads its own
+            let loss = if target.len() == length { current.loses(to) } else { shorter.loses(to) }
+            wins = wins || loss
+        }
+        if wins == current.loses(rank) { fail WrongLabel { length, rank } }
+    }
+    checks
+}

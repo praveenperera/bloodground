@@ -1,0 +1,120 @@
+/// Text rules copied from Python's `str` and `re`, so output matches the indexer byte for byte
+namespace research_index
+
+/// Whether `c` is whitespace to `str.strip()` and to `\s`
+///
+/// Python also counts U+001C to U+001F, which Unicode's White_Space property leaves out
+pub fn is_space(c: u32) -> bool {
+    (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F
+        || c == 0x3000
+}
+
+/// Whether `c` matches `\d`, which accepts every script's decimal digits
+pub fn is_digit(c: u32) -> bool {
+    for zero in DIGIT_ZEROS {
+        if c < zero { return false }
+        if c - zero < 10 { return true }
+    }
+    false
+}
+
+/// `s` without leading and trailing whitespace, like `str.strip()`
+pub fn strip(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        if !is_space(d.c) {
+            if start == s.len() { start = at }
+            end = next
+        }
+        at = next
+    }
+    if start >= end { return "" }
+    s[start..end].clone()
+}
+
+/// Whether `s` is empty or only whitespace
+pub fn is_blank(s: str) -> bool {
+    for c in s.chars() {
+        if !is_space(c) { return false }
+    }
+    true
+}
+
+/// `s` with CRLF and lone CR turned into LF, like Python's text mode
+pub fn universal_newlines(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// The lowercased extension of `path` with its dot, like `os.path.splitext(path)[1].lower()`
+///
+/// Leading dots belong to the name, so `.env` has no extension
+pub fn extension(path: str) -> str {
+    let name = base_name(path)
+    let lead: u64 = 0
+    while lead < name.len() && name.byte(lead) == '.' { lead += 1 }
+    let dot = name.rfind(".") ?? 0
+    if dot < lead || dot == 0 { return "" }
+    lower(name[dot..])
+}
+
+/// `s` in lowercase, like `str.lower()`, including dotted capital I and final sigma
+pub fn lower(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() {
+        let scalar: u32 = c
+        chars.push(scalar)
+    }
+    let out: str = ""
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c == 0x130 {
+            out.push_scalar(0x69)
+            out.push_scalar(0x307)
+        } else if c == 0x3A3 {
+            let sigma: u32 = if is_final_sigma(chars, i) { 0x3C2 } else { 0x3C3 }
+            out.push_scalar(sigma)
+        } else {
+            out.push_scalar(lower_scalar(c))
+        }
+    }
+    out
+}
+
+priv fn lower_scalar(c: u32) -> u32 {
+    for run in LOWER_RUNS {
+        let (first, last, step, delta) = run
+        if c < first { return c }
+        if c <= last && (c - first) % step == 0 { return (c.to_i32() + delta).to_u32() }
+    }
+    c
+}
+
+/// A capital sigma ends a word when a cased letter comes before it and none comes after,
+/// skipping case-ignorable characters on both sides
+priv fn is_final_sigma(chars: [u32], at: u64) -> bool {
+    let before = false
+    let i = at
+    while i > 0 {
+        i -= 1
+        if in_ranges(CASE_IGNORABLE, chars[i]) { continue }
+        before = in_ranges(CASED, chars[i])
+        break
+    }
+    if !before { return false }
+    for j in at + 1..chars.len() {
+        if in_ranges(CASE_IGNORABLE, chars[j]) { continue }
+        return !in_ranges(CASED, chars[j])
+    }
+    true
+}
+
+priv fn in_ranges(ranges: [(u32, u32)], c: u32) -> bool {
+    for r in ranges {
+        if c < r.0 { return false }
+        if c <= r.1 { return true }
+    }
+    false
+}

@@ -1,0 +1,5 @@
+.blood/
+*.o
+*.bin
+/zeckendorf
+/build/

@@ -1,0 +1,105 @@
+/// The finite transition graph and its breadth-first searches.
+namespace blood_graph_audit
+
+/// A position in the document's `states`.
+@derive(Copy, Eq, Ord, Show)
+pub struct StateId { pub index: u64 }
+
+/// A reduction class, named by its lowest member state.
+@derive(Copy, Eq, Ord, Show)
+pub struct ClassId { pub index: u64 }
+
+/// A position in `System.actions`, which is sorted by name.
+@derive(Copy, Eq, Ord, Show)
+pub struct ActionId { pub index: u64 }
+
+@derive(Copy, Eq, Ord)
+pub struct Edge {
+    pub from: StateId
+    pub to: StateId
+    pub action: Option<ActionId>
+}
+
+/// Edges sorted by source, target and action. `starts[s]..starts[s + 1]` are the edges out of `s`.
+pub struct Graph {
+    pub init: Vec<StateId>
+    pub edges: Vec<Edge>
+    pub starts: Vec<u64>
+}
+
+pub fn Graph.new(states: u64, move init: Vec<StateId>, move edges: Vec<Edge>) -> Graph {
+    edges.sort()
+    let starts: Vec<u64> = Vec.filled(states + 1, 0)
+    for edge in edges {
+        starts[edge.from.index + 1] += 1
+    }
+    for i in 0..states {
+        starts[i + 1] += starts[i]
+    }
+    Graph { init: move init, edges: move edges, starts: move starts }
+}
+
+pub fn Graph.state_count(graph: Graph) -> u64 { graph.starts.len() - 1 }
+
+pub fn Graph.outgoing(graph: Graph, state: StateId) -> [Edge] {
+    graph.edges.view_of()[graph.starts[state.index]..graph.starts[state.index + 1]]
+}
+
+/// How a search first reached a state.
+@derive(Copy, Eq)
+pub enum Origin {
+    Unseen
+    Initial
+    From { parent: StateId }
+}
+
+/// Whether a search ran out of states or stopped at its cap with states left.
+@derive(Copy, Eq, Show)
+pub enum Extent {
+    Exhausted
+    Capped
+}
+
+pub struct Search {
+    /// Visited states, nearest to an initial state first.
+    pub visited: Vec<StateId>
+    pub origin: Vec<Origin>
+    pub extent: Extent
+}
+
+/// Visits at most `cap` states breadth first. Initial states and successors are taken lowest
+/// first, so each recorded path is shortest and the choice among equal lengths is fixed.
+pub fn Graph.search(graph: Graph, cap: Option<u64>) -> Search {
+    let origin: Vec<Origin> = Vec.filled(graph.state_count(), Origin.Unseen)
+    let visited: Vec<StateId> = []
+    let limit = cap ?? std.u64.MAX
+    for state in graph.init {
+        if visited.len() == limit { return Search { visited, origin, extent: .Capped } }
+        origin[state.index] = .Initial
+        visited.push(state)
+    }
+    let next: u64 = 0
+    while next < visited.len() {
+        let state = visited[next]
+        for edge in graph.outgoing(state) {
+            if origin[edge.to.index] != .Unseen { continue }
+            if visited.len() == limit { return Search { visited, origin, extent: .Capped } }
+            origin[edge.to.index] = .From(state)
+            visited.push(edge.to)
+        }
+        next += 1
+    }
+    Search { visited, origin, extent: .Exhausted }
+}
+
+/// The recorded path from an initial state to `state`, both included.
+pub fn path_to(origin: Vec<Origin>, state: StateId) -> Vec<StateId> {
+    let path: Vec<StateId> = [state]
+    let at = state
+    while origin[at.index] is .From(parent) {
+        path.push(parent)
+        at = parent
+    }
+    path.reverse()
+    path
+}

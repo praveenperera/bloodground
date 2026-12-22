@@ -1,0 +1,64 @@
+/// Fibonacci parts and the legal replacements of one adjacent pair
+namespace zeckendorf
+
+/// Rows and columns of a table indexed by a sum or a length from 0 through 54
+pub const SPAN: u64 = 55
+
+/// The number of parts a word may use
+pub const PART_COUNT: u64 = 8
+
+priv const VALUES: [u64; 8] = [1, 2, 3, 5, 8, 13, 21, 34]
+
+/// The sum of the ones the game starts from. The part table stops at 34, and a sum of 55 could use the part 55
+pub type Weight = u64 where self >= 1 && self <= 54
+
+/// The weight as a plain count
+pub fn Weight.raw(w: Weight) -> u64 { w }
+
+/// One Fibonacci part, held as its position in the ascending part table
+@derive(Copy, Eq)
+pub struct Part { priv raw: u64 }
+
+/// The part at `index` in the ascending table
+pub fn Part.at(index: u64) -> Part {
+    assert index < PART_COUNT
+    Part { raw: index }
+}
+
+/// The position of `p` in the ascending table
+pub fn Part.index(p: Part) -> u64 { p.raw }
+
+/// The Fibonacci number `p` stands for
+pub fn Part.value(p: Part) -> u64 { VALUES[p.raw] }
+
+/// The parts a word of sum `sum` can start with, in ascending order
+pub fn Part.within(sum: u64) -> Vec<Part> {
+    [Part { raw: i } for i in 0..PART_COUNT if VALUES[i] <= sum]
+}
+
+/// What one move puts in place of an adjacent pair
+@derive(Copy, Eq)
+pub enum Exchange {
+    /// Two neighbors become their sum, so the word gets one part shorter
+    Merge(Part)
+    /// The pair keeps its length and gets lexicographically smaller
+    Replace(Part, Part)
+}
+
+/// The only move on the adjacent pair `a`, `b`, if there is one
+pub fn exchange(a: Part, b: Part) -> Option<Exchange> {
+    let (left, right) = (a.raw, b.raw)
+    if left == 0 && right == 0 {
+        .Some(.Merge(Part.at(1)))
+    } else if right == left + 1 {
+        .Some(.Merge(Part.at(left + 2)))
+    } else if left == right {
+        // twos split into one and three, larger pairs into the parts two below and one above
+        let low = if left < 2 { 0 } else { left - 2 }
+        .Some(.Replace(Part.at(low), Part.at(left + 1)))
+    } else if left > right {
+        .Some(.Replace(b, a))
+    } else {
+        .None
+    }
+}

@@ -1,0 +1,135 @@
+namespace speaker_diff
+
+const MEETING_REF: str = "SPEAKER meeting 1 0 10 <NA> <NA> alice <NA> <NA>\nSPEAKER meeting 1 8 6 <NA> <NA> bob <NA> <NA>\nSPEAKER meeting 1 20 2 <NA> <NA> alice <NA> <NA>\nSPEAKER meeting 1 30 2 <NA> <NA> alice <NA> <NA>\n"
+const MEETING_HYP: str = "SPEAKER meeting 1 0 9 <NA> <NA> spk1 <NA> <NA>\nSPEAKER meeting 1 9 5 <NA> <NA> spk2 <NA> <NA>\nSPEAKER meeting 1 21 2 <NA> <NA> spk1 <NA> <NA>\nSPEAKER meeting 1 30 2 <NA> <NA> spk2 <NA> <NA>\n"
+// matching the longest overlap first gives A -> X and 5 s correct, the best total is 8 s
+const CALL_REF: str = "SPEAKER call 1 0 9 <NA> <NA> A <NA> <NA>\nSPEAKER call 1 10 4 <NA> <NA> B <NA> <NA>\n"
+const CALL_HYP: str = "SPEAKER call 1 0 5 <NA> <NA> X <NA> <NA>\nSPEAKER call 1 5 4 <NA> <NA> Y <NA> <NA>\nSPEAKER call 1 10 4 <NA> <NA> X <NA> <NA>\n"
+
+/// What one run printed and returned.
+priv struct Outcome {
+    status: u8
+    out: str
+    err: str
+}
+
+priv fn run_on(reference: str, hypothesis: str, options: Vec<str>) -> Outcome {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        try {
+            std.sys.write_text("ref", reference)?
+            std.sys.write_text("hyp", hypothesis)?
+        } catch { std.sys.IoError { .. } => return Outcome { status: 99, out: "", err: "fixture not written" } }
+        let args = options.clone()
+        args.push("ref")
+        args.push("hyp")
+        let status = run_cli(args)
+        Outcome {
+            status,
+            out: std.sys.Stdio.Capture.stdout_text() ?? "not UTF-8",
+            err: std.sys.Stdio.Capture.stderr_text() ?? "not UTF-8",
+        }
+    }
+}
+
+priv fn total(json: str, field: str) -> u64 fails { std.json.Bad } {
+    let report = std.json.Cursor.new(json)
+    let totals = report.field("totals")?
+    totals.field(field)?.as_u64()?
+}
+
+test "overlap, miss, false alarm and confusion by hand" {
+    let run = run_on(MEETING_REF, MEETING_HYP, [])
+    assert run.status == 1 && run.err == ""
+    assert run.out == """
+    Recording meeting
+      DER                30.0000%
+      Reference speech   20.000 s
+      Hypothesis speech  18.000 s
+      Correct            15.000 s
+      Missed             3.000 s
+      False alarm        1.000 s
+      Confusion          2.000 s
+      Speakers
+        alice -> spk1  (10.000 s together)
+        bob -> spk2  (5.000 s together)
+      Differences: 5
+        8.000 - 9.000  missed 1  alice + bob -> spk1
+        9.000 - 10.000  missed 1  alice + bob -> spk2
+        20.000 - 21.000  missed 1  alice -> silence
+        22.000 - 23.000  false alarm 1  silence -> spk1
+        30.000 - 32.000  confused 1  alice -> spk2
+
+
+    """
+}
+
+test "the JSON report holds the same numbers and pools recordings" {
+    let run = run_on("$MEETING_REF$CALL_REF", "$CALL_HYP$MEETING_HYP", ["--json"])
+    assert run.status == 1 && run.err == ""
+    assert total(run.out, "reference_speech_ns")? == 33_000_000_000
+    assert total(run.out, "missed_ns")? == 3_000_000_000
+    assert total(run.out, "false_alarm_ns")? == 1_000_000_000
+    assert total(run.out, "confusion_ns")? == 7_000_000_000
+    assert total(run.out, "error_ns")? == 11_000_000_000
+    assert run.out.starts_with("{\"schema\":\"speaker-diff/1\",\"reference_file\":\"ref\",\"hypothesis_file\":\"hyp\",\"settings\":{\"collar_ns\":0,\"score_overlap\":true},\"agrees\":false,")
+    assert run.out.contains("\"mapping\":[{\"reference\":\"A\",\"hypothesis\":\"Y\",\"overlap_ns\":4000000000},{\"reference\":\"B\",\"hypothesis\":\"X\",\"overlap_ns\":4000000000}]")
+    assert run.out.contains("\"discrepancies\":[{\"start_ns\":0,\"end_ns\":5000000000,\"reference_speakers\":[\"A\"],\"hypothesis_speakers\":[\"X\"],\"missed\":0,\"false_alarm\":0,\"confused\":1}]")
+}
+
+test "renamed speakers agree" {
+    let run = run_on(CALL_REF, CALL_REF.replace(" A ", " B2 ").replace(" B ", " A ").replace(" B2 ", " B "), [])
+    assert run.status == 0
+    assert run.out.contains("A -> B  (9.000 s together)") && run.out.contains("B -> A  (4.000 s together)")
+    assert run.out.contains("DER                0.0000%") && run.out.contains("Differences: 0")
+}
+
+test "different recording IDs need an explicit map, even one against one" {
+    let other = CALL_REF.replace(" call ", " tape7 ")
+    let refused = run_on(CALL_REF, other, [])
+    assert refused.status == 2 && refused.out == ""
+    assert refused.err.contains("only in the reference: call") && refused.err.contains("only in the hypothesis: tape7")
+    let mapped = run_on(CALL_REF, other, ["--map", "call", "tape7"])
+    assert mapped.status == 0 && mapped.out.starts_with("Recording call -> tape7\n")
+}
+
+test "a map beats equal names and can swap recordings" {
+    let both = "SPEAKER a 1 0 1 <NA> <NA> x\nSPEAKER b 1 5 1 <NA> <NA> x\n"
+    let swapped = "SPEAKER a 1 5 1 <NA> <NA> x\nSPEAKER b 1 0 1 <NA> <NA> x\n"
+    assert run_on(both, swapped, []).status == 1
+    assert run_on(both, swapped, ["--map", "a", "b", "--map", "b", "a"]).status == 0
+    let half = run_on(both, swapped, ["--map", "a", "b"])
+    assert half.status == 2
+    assert half.err.contains("only in the reference: b") && half.err.contains("only in the hypothesis: a")
+}
+
+test "pairing options must name real recordings and use each once" {
+    let unknown = run_on(CALL_REF, CALL_HYP, ["--map", "call", "nope"])
+    assert unknown.status == 2 && unknown.err.contains("--map names recording 'nope', but the hypothesis file has no such recording")
+    let twice = run_on(CALL_REF, CALL_HYP, ["--map", "call", "call", "--silent-hypothesis", "call"])
+    assert twice.status == 2 && twice.err.contains("more than one option covers reference recording 'call'")
+}
+
+test "a silent side must be declared" {
+    assert run_on(CALL_REF, "", []).status == 2
+    let missed = run_on(CALL_REF, "", ["--silent-hypothesis", "call"])
+    assert missed.status == 1
+    assert missed.out.starts_with("Recording call -> (silent)\n  DER                100.0000%\n")
+    let extra = run_on("", CALL_HYP, ["--silent-reference", "call", "--json"])
+    assert extra.status == 1
+    assert total(extra.out, "false_alarm_ns")? == 13_000_000_000
+    assert extra.out.contains("\"der\":null") && extra.out.contains("\"reference_id\":null")
+    let both = run_on("", "", [])
+    assert both.status == 0 && both.out == "Neither file has any recordings\n"
+}
+
+test "bad input exits 2 with the file and line and prints no report" {
+    let bad = run_on(CALL_REF, "${CALL_HYP}SPEAKER call 1 zero 1 <NA> <NA> X\n", ["--json"])
+    assert bad.status == 2 && bad.out == ""
+    assert bad.err == "speaker-diff: hyp:4: start 'zero' is not a plain, non-negative decimal number\n"
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_cli(["gone", "gone"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("can't read gone: ")
+        assert run_cli(["only-one"]) == 2
+        assert run_cli(["--help"]) == 0
+    }
+}

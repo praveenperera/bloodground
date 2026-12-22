@@ -1,0 +1,69 @@
+/// `blood-research-index`: a Markdown topic index for Git repositories
+namespace research_index
+
+priv const USAGE: str = "usage: blood-research-index [--check | --write]\n\nRun it inside the repository to index.\n\n  --check  report broken layout rules and a stale INDEX.md (default)\n  --write  regenerate INDEX.md, then check\n  --help   show this help\n\nExit status: 0 clean, 1 problems found or the run failed, 2 bad arguments."
+
+/// What the arguments ask for
+@derive(Copy, Eq)
+pub enum Mode {
+    Check,
+    Write,
+    Help,
+}
+
+/// Parses the arguments, or `None` when they are not a valid request
+pub fn parse_args(args: [str]) -> Option<Mode> {
+    if args.len() == 0 { return .Some(.Check) }
+    if args.len() > 1 { return .None }
+    if args[0] == "--check" { return .Some(.Check) }
+    if args[0] == "--write" { return .Some(.Write) }
+    if args[0] == "--help" || args[0] == "-h" { return .Some(.Help) }
+    .None
+}
+
+/// What a finished run found
+pub struct Report {
+    pub topics: u64,
+    pub problems: Vec<Problem>,
+}
+
+/// The diagnostics the indexer prints for `r`
+pub fn Report.text(r: Report) -> str {
+    let out: str = ""
+    for p in r.problems {
+        out.push(p.message())
+        out.push("\n")
+    }
+    out.push("${r.topics} topics, ${r.problems.len()} problems\n")
+    out
+}
+
+/// Indexes the repository around `dir` (the current directory when empty), writing `INDEX.md` first when asked
+pub fn index(dir: str, write: bool) -> Report needs { std.sys.Process, std.sys.Fs } fails { Fault } {
+    let repo = Repo.open(dir)?
+    let topics = repo.topics()?
+    let expected = render(topics)
+    if write { repo.write_index(expected)? }
+    let problems = repo.problems(topics)
+    if repo.read_index()? != expected { problems.push(.StaleIndex) }
+    Report { topics: topics.len(), problems }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let .Some(mode) = parse_args(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if mode == Mode.Help {
+        std.sys.Stdio.write_out("$USAGE\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    let report = index("", mode == Mode.Write) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-research-index: ${e.message()}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_err_bytes(report.text()) catch { std.sys.IoError { .. } => return 1 }
+    if report.problems.is_empty() { 0 } else { 1 }
+}

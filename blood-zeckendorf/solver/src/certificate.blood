@@ -1,0 +1,44 @@
+/// The certificate file: one row per length from one up, with no header or trailer
+namespace zeckendorf
+
+priv const CHUNK_WORDS: u64 = 8192
+
+/// Streams a row as little-endian words
+pub fn each_chunk(row: Row, write: [u8] -> () fails E) fails { E } {
+    let buffer = std.bytes.Bytes.with_capacity(CHUNK_WORDS * 8)
+    for i in 0..row.word_count() {
+        buffer.push_u64_le(row.word(i))
+        if buffer.len() == CHUNK_WORDS * 8 {
+            write(buffer.view_of())?
+            buffer.clear()
+        }
+    }
+    if !buffer.is_empty() { write(buffer.view_of())? }
+}
+
+priv fn write_rows(weight: Weight, schedule: Schedule, file: std.os.Fd) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, WrongLabel } {
+    let solver = Solver.new(weight, schedule, .Sample)
+    while solver.advance()? {
+        each_chunk(solver.row(), { bytes => std.sys.Fs.write_all(file, bytes)? })?
+    }
+    solver.finish()
+}
+
+/// Solves `weight` into a new file at `path`. An existing file is left alone, and a failed run
+/// removes the file it started
+pub fn save(weight: Weight, schedule: Schedule, path: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, WrongLabel } {
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    errdefer discard(path)
+    let outcome = {
+        errdefer std.sys.Fs.close_quiet(move file)
+        write_rows(weight, schedule, file)?
+    }
+    std.sys.Fs.close(move file)?
+    outcome
+}
+
+priv fn discard(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("could not remove $path")
+    }
+}

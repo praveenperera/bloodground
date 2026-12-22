@@ -1,0 +1,108 @@
+/// Explains the winning openings from the last three rows of a verified certificate
+namespace zeckendorf
+
+/// The smallest weight whose certificate has the three rows replies read
+pub type ReplyWeight = u64 where self >= 3 && self <= 54
+
+/// The file does not hold the certificate of this weight
+@derive(Copy, Eq)
+pub enum BadCertificate {
+    WrongLength { expected: u64, found: u64 }
+    InconsistentTail
+}
+
+/// Which openings the second player can answer, and which are left
+@derive(Eq)
+pub struct Replies {
+    weight: ReplyWeight
+    /// Openings answered by merging the one before them with their two into a three
+    triples: Vec<u64>
+    /// Pairs of disjoint openings that answer each other
+    doubles: Vec<(u64, u64)>
+    uncovered: Vec<u64>
+    /// The winning openings
+    starts: Vec<u64>
+}
+
+/// Whether the player to move loses at `rank` of the row that starts at byte `row`
+priv fn loses(bytes: [u8], row: u64, rank: u64) -> bool { bytes[row + rank / 8] >> (rank % 8).to_u8() & 1 == 1 }
+
+/// The ones a word has, with chosen positions raised to larger parts
+priv fn raised(length: u64, at: Vec<u64>, part: Part) -> Vec<Part> {
+    [if at.contains(i) { part } else { Part.at(0) } for i in 0..length]
+}
+
+/// Reads the replies from the last rows of the certificate for `weight`
+pub fn Replies.read(weight: ReplyWeight, tail: [u8]) -> Replies fails { BadCertificate } {
+    let n: u64 = weight
+    let counts = Counts.new(Weight(n))
+    let length = n - 2
+    let pairs = row_bytes(counts.words(n, length))
+    if tail.len() != tail_bytes(weight) {
+        fail .WrongLength { expected: tail_bytes(weight), found: tail.len() }
+    }
+    let out = Replies { weight, triples: [], doubles: [], uncovered: [], starts: [] }
+    let answered: Vec<bool> = [false for _ in 0..n]
+    for i in 1..n {
+        if i > 1 && loses(tail, 0, counts.rank(n, raised(length, [i - 2], Part.at(2)))) {
+            out.triples.push(i)
+            answered[i] = true
+        }
+        for j in i + 2..n {
+            if loses(tail, 0, counts.rank(n, raised(length, [i - 1, j - 2], Part.at(1)))) {
+                out.doubles.push((i, j))
+                answered[i] = true
+                answered[j] = true
+            }
+        }
+    }
+    out.uncovered = [i for i in 1..n if !answered[i]]
+    // in each run of unanswered openings the last one wins, then every other one to its left
+    let k = n
+    while k > 1 {
+        k -= 1
+        let next_wins = !out.starts.is_empty() && out.starts[out.starts.len() - 1] == k + 1
+        if !answered[k] && !next_wins { out.starts.push(k) }
+    }
+    out.starts.reverse()
+    let singles: u64 = 0
+    for i in out.starts { singles |= 1u64 << (n - 1 - i) }
+    let start: u64 = if out.starts.is_empty() { 1 } else { 0 }
+    if load_word(tail, pairs) != singles || load_word(tail, pairs + 8) != start { fail .InconsistentTail }
+    out
+}
+
+priv fn load_word(bytes: [u8], at: u64) -> u64 {
+    let word: u64 = 0
+    for i in 0u64..8 { word |= bytes[at + i].to_u64() << (8 * i) }
+    word
+}
+
+/// The bytes the last three rows take
+pub fn tail_bytes(weight: ReplyWeight) -> u64 {
+    let n: u64 = weight
+    // the row of single twos and the row of ones fit one word each up to the largest weight
+    row_bytes(n - 2 + (n - 2) * (n - 3) / 2) + 16
+}
+
+/// Reads the replies from the certificate file for `weight`
+pub fn load_replies(weight: ReplyWeight, path: str) -> Replies needs { std.sys.Fs } fails { std.sys.IoError, BadCertificate } {
+    let expected = Size.of(Weight(weight)).certificate_bytes
+    let size = tail_bytes(weight)
+    let file = std.sys.Fs.open(path, .Read)?
+    let tail = {
+        errdefer std.sys.Fs.close_quiet(move file)
+        let found = std.sys.Fs.size(file)?
+        if found != expected { fail BadCertificate.WrongLength { expected, found } }
+        std.sys.Fs.read_exact_at(file, expected - size, size)?
+    }
+    std.sys.Fs.close(move file)?
+    Replies.read(weight, tail)?
+}
+
+pub fn Replies.line(r: Replies) -> str {
+    let doubles: Vec<str> = ["(${d.0}, ${d.1})" for d in r.doubles]
+    let body = std.text.join(doubles, ", ")
+    let n: u64 = r.weight
+    "tail n=$n triple_at=${list(r.triples)} double_at=[$body] uncovered=${list(r.uncovered)} starts=${list(r.starts)}\n"
+}

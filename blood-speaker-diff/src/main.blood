@@ -1,0 +1,69 @@
+/// The `speaker-diff` command.
+namespace speaker_diff
+
+const NAME: str = "speaker-diff"
+const VERSION: str = "0.1.0"
+
+/// Compare speaker labels in two RTTM files.
+@cli.Command(after_help: "Scoring uses no collar and counts overlapped speech. Times are exact to 1 ns.\n\nExit status: 0 when the files agree, 1 when they differ, 2 on bad input or usage.")
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(help: "print one JSON report instead of text")
+    json: bool,
+    @cli.Command(arity: 2, value_name: "REF_ID HYP_ID", help: "treat these two recording IDs as one recording (repeatable)")
+    map: Vec<(str, str)>,
+    @cli.Command(value_name: "ID", help: "this hypothesis recording has no speech in the reference (repeatable)")
+    silent_reference: Vec<str>,
+    @cli.Command(value_name: "ID", help: "this reference recording has no speech in the hypothesis (repeatable)")
+    silent_hypothesis: Vec<str>,
+    @cli.Command(positional: true, help: "RTTM file taken as correct")
+    reference: str,
+    @cli.Command(positional: true, help: "RTTM file to check against it")
+    hypothesis: str,
+}
+
+/// Bad input or a failed read, ready to print.
+priv struct Refused { message: str }
+
+/// Program entry.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } { run_cli(std.os.args()) }
+
+/// Runs the command on its arguments and returns the exit status.
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = try { cli.parse_versioned<Args>(NAME, VERSION, args)? } catch { u => return cli.report(u) }
+    try {
+        let report = compare_files(parsed)?
+        let text = if parsed.json { "${std.json.encode(report)}\n" } else { render_text(report) }
+        std.sys.Stdio.write_out(text)?
+        if report.agrees { 0 } else { 1 }
+    } catch {
+        Refused { message } => {
+            std.sys.Stdio.eprintln("$NAME: $message")
+            2
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("$NAME: can't write the report")
+            2
+        },
+    }
+}
+
+priv fn compare_files(args: Args) -> Report needs { std.sys.Fs } fails { Refused } {
+    let reference = read_rttm(args.reference)?
+    let hypothesis = read_rttm(args.hypothesis)?
+    let rules = PairRules {
+        maps: [IdMap { reference: m.0.clone(), hypothesis: m.1.clone() } for m in args.map],
+        silent_reference: args.silent_reference.clone(),
+        silent_hypothesis: args.silent_hypothesis.clone(),
+    }
+    let pairs = pair_recordings(move reference, move hypothesis, rules) catch { e => fail Refused { message: e.message() } }
+    build_report(args.reference, args.hypothesis, move pairs)
+}
+
+priv fn read_rttm(path: str) -> Vec<Recording> needs { std.sys.Fs } fails { Refused } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Refused { message: "can't read $path: ${std.text.show(kind)}" },
+        std.Malformed { .. } => fail Refused { message: "$path is not UTF-8 text" },
+    }
+    parse_rttm(text) catch { ParseError { line, reason } => fail Refused { message: "$path:$line: $reason" } }
+}

@@ -1,0 +1,36 @@
+namespace research_index
+
+test "strip removes Python whitespace and nothing else" {
+    assert strip(" \t\u{1c}\u{1f}\u{85}\u{a0}\u{3000}a b\u{2028}\n") == "a b"
+    assert strip("\u{200b}a\u{feff}") == "\u{200b}a\u{feff}"
+    assert strip(" \n") == ""
+    assert is_blank("\u{1d}\u{205f}")
+    assert !is_blank("\u{200b}")
+}
+
+test "digits of any script count, other numbers do not" {
+    assert is_digit('0') && is_digit('9') && is_digit(0x660) && is_digit(0xFF19) && is_digit(0x1FBF9)
+    assert !is_digit('/') && !is_digit(':') && !is_digit(0xB2) && !is_digit(0x2167) && !is_digit(0x1FBFA)
+}
+
+test "every newline style reads as LF" {
+    assert universal_newlines("a\r\nb\rc\n\r\r\n") == "a\nb\nc\n\n\n"
+}
+
+test "extension follows splitext" {
+    assert extension("a/x.tar.GZ") == ".gz"
+    assert extension("a/.env") == ""
+    assert extension("a/..md") == ""
+    assert extension("a/.env.md") == ".md"
+    assert extension("a/x.") == "."
+    assert extension("a.b/README") == ""
+}
+
+test "lower follows Python's full mapping" {
+    assert lower("ÀÉẞ\u{212a}𐐀日本1") == "àéßk𐐨日本1"
+    assert lower("\u{130}") == "i\u{307}"
+    assert lower("ΟΔΟΣ") == "οδος"
+    assert lower(".Σ") == ".σ"
+    assert lower("ΑΣ'") == "ας'"
+    assert lower("ΑΣ'Α") == "ασ'α"
+}

@@ -1,0 +1,147 @@
+/// Topics: directories whose `README.md` opens with a title and a status line
+namespace research_index
+
+/// How far along a topic is, as its README states it
+@derive(Copy, Eq)
+pub enum Status {
+    Active,
+    Finished,
+    Superseded,
+    Archived,
+}
+
+/// Every status, in the order diagnostics list them
+pub const STATUSES: [Status; 4] = [Status.Active, Status.Finished, Status.Superseded, Status.Archived]
+
+/// The word a README uses for `s`
+pub fn Status.word(s: Status) -> str {
+    match s {
+        .Active => "active",
+        .Finished => "finished",
+        .Superseded => "superseded",
+        .Archived => "archived",
+    }
+}
+
+/// The parsed head of a topic README
+pub struct Header {
+    pub status: Status,
+    /// `DDDD-DD-DD`, not checked against a calendar because the indexer does not either
+    pub updated: str,
+    pub summary: str,
+}
+
+/// A topic directory and what its README says
+pub struct Topic {
+    /// The directory, relative to the repository root
+    pub path: str,
+    pub header: Header,
+}
+
+/// The longest summary the index shows, in characters
+pub const SUMMARY_CHARS: u64 = 220
+
+/// Parses a topic README, or `None` when its header is missing or malformed
+pub fn parse_readme(text: str) -> Option<Header> {
+    let lines = text.split("\n")
+    let at: u64 = 0
+    while at < lines.len() && is_blank(lines[at]) { at += 1 }
+    if at == lines.len() || !lines[at].starts_with("# ") { return .None }
+    at += 1
+    while at < lines.len() && is_blank(lines[at]) { at += 1 }
+    if at == lines.len() { return .None }
+    let .Some(line) = parse_status_line(lines[at]) else { return .None }
+    let (status, updated) = line
+    .Some(Header { status, updated, summary: summarize(lines, at + 1) })
+}
+
+/// Parses `Status: <status> · Updated: <date>` with optional trailing whitespace
+priv fn parse_status_line(line: str) -> Option<(Status, str)> {
+    for status in STATUSES {
+        let head = "Status: ${status.word()} · Updated: "
+        if line.starts_with(head) {
+            let .Some(updated) = parse_date(line[head.len()..]) else { return .None }
+            return .Some((status, updated))
+        }
+    }
+    .None
+}
+
+/// The leading `DDDD-DD-DD` of `s` when only whitespace follows it
+priv fn parse_date(s: str) -> Option<str> {
+    let at: u64 = 0
+    for i in 0..10 {
+        if at >= s.len() { return .None }
+        let d = std.text.decode_char(s, at)
+        let ok = if i == 4 || i == 7 { d.c == 0x2D } else { is_digit(d.c) }
+        if !ok { return .None }
+        at += d.len
+    }
+    if !is_blank(s[at..]) { return .None }
+    .Some(s[..at].clone())
+}
+
+/// The first paragraph from line `from`, joined and shortened
+priv fn summarize(lines: Vec<str>, from: u64) -> str {
+    let parts: Vec<str> = []
+    for i in from..lines.len() {
+        if is_blank(lines[i]) {
+            if parts.is_empty() { continue }
+            break
+        }
+        if lines[i].starts_with("#") { break }
+        parts.push(strip(lines[i]))
+    }
+    shorten(std.text.join(parts, " "))
+}
+
+/// Cuts text over the limit back to the last space that fits
+priv fn shorten(text: str) -> str {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && count < SUMMARY_CHARS {
+        at += std.text.decode_char(text, at).len
+        count += 1
+    }
+    if at == text.len() { return text.clone() }
+    let kept = text[..at]
+    let end = kept.rfind(" ") ?? kept.len()
+    "${kept[..end]}…"
+}
+
+/// The outermost topics of a repository, in tracked order
+pub struct Topics {
+    priv items: Vec<Topic>,
+    priv dirs: Set<str>,
+}
+
+/// Keeps the candidates that no other candidate contains
+pub fn Topics.from_candidates(move candidates: Vec<Topic>) -> Topics {
+    let all: Set<str> = Set.new()
+    for c in candidates { let _ = all.insert(c.path.clone()) }
+    let items: Vec<Topic> = []
+    let dirs: Set<str> = Set.new()
+    for c in move candidates {
+        if has_ancestor(all, c.path) { continue }
+        // git lists a conflicted file once per stage
+        if dirs.insert(c.path.clone()) { items.push(move c) }
+    }
+    Topics { items, dirs }
+}
+
+pub fn Topics.len(t: Topics) -> u64 { t.items.len() }
+
+pub fn Topics.view_of(t: Topics) -> [Topic] { t.items.view_of() }
+
+/// Whether `path` lies below a topic directory
+pub fn Topics.contain(t: Topics, path: str) -> bool { has_ancestor(t.dirs, path) }
+
+/// Whether `dir` is a topic directory or lies below one
+pub fn Topics.cover(t: Topics, dir: str) -> bool { t.dirs.contains(dir) || has_ancestor(t.dirs, dir) }
+
+priv fn has_ancestor(dirs: Set<str>, path: str) -> bool {
+    for i in 0..path.len() {
+        if path.byte(i) == '/' && dirs.contains(path[..i]) { return true }
+    }
+    false
+}

@@ -1,0 +1,227 @@
+namespace speaker_diff
+
+/// Names the JSON layout. It changes whenever a field changes meaning or goes away.
+pub const SCHEMA: str = "speaker-diff/1"
+
+/// The JSON report. Every `_ns` field is an exact count of nanoseconds.
+@derive(std.Json)
+pub struct Report {
+    schema: str
+    reference_file: str
+    hypothesis_file: str
+    settings: Settings
+    /// True when no time is missed, falsely added or confused. Labels may still differ
+    agrees: bool
+    totals: Totals
+    recordings: Vec<RecordingReport>
+}
+
+/// The scoring rules in force, so a reader can check they match another scorer's.
+@derive(std.Json, Copy)
+pub struct Settings {
+    collar_ns: u64
+    score_overlap: bool
+}
+
+/// Scores for one recording or for all of them pooled.
+@derive(std.Json)
+pub struct Totals {
+    reference_speech_ns: u64
+    hypothesis_speech_ns: u64
+    correct_ns: u64
+    missed_ns: u64
+    false_alarm_ns: u64
+    confusion_ns: u64
+    error_ns: u64
+    /// `error_ns / reference_speech_ns`, or null when the reference has no speech
+    der: Option<f64>
+}
+
+/// One compared recording. An ID is null when the user declared that side silent.
+@derive(std.Json)
+pub struct RecordingReport {
+    reference_id: Option<str>
+    hypothesis_id: Option<str>
+    reference_channel: Option<str>
+    hypothesis_channel: Option<str>
+    /// Time counted once although one speaker's own turns overlap
+    reference_self_overlap_ns: u64
+    hypothesis_self_overlap_ns: u64
+    scores: Totals
+    mapping: Vec<MappedSpeaker>
+    unmapped_reference: Vec<str>
+    unmapped_hypothesis: Vec<str>
+    discrepancies: Vec<Interval>
+}
+
+/// A reference speaker and the hypothesis speaker it maps to.
+@derive(std.Json)
+pub struct MappedSpeaker {
+    reference: str
+    hypothesis: str
+    overlap_ns: u64
+}
+
+/// A discrepancy with speaker labels.
+@derive(std.Json)
+pub struct Interval {
+    start_ns: u64
+    end_ns: u64
+    reference_speakers: Vec<str>
+    hypothesis_speakers: Vec<str>
+    missed: u64
+    false_alarm: u64
+    confused: u64
+}
+
+priv fn Totals.of(tally: Tally) -> Totals {
+    Totals {
+        reference_speech_ns: tally.reference_ns,
+        hypothesis_speech_ns: tally.hypothesis_ns,
+        correct_ns: tally.correct_ns,
+        missed_ns: tally.missed_ns,
+        false_alarm_ns: tally.false_alarm_ns,
+        confusion_ns: tally.confusion_ns,
+        error_ns: tally.errors_ns(),
+        der: tally.der(),
+    }
+}
+
+/// One side of a comparison, empty when the user declared it silent.
+priv struct Half {
+    id: Option<str>
+    channel: Option<str>
+    self_overlap_ns: u64
+    speakers: Vec<Speaker>
+}
+
+priv fn Half.silent() -> Half { Half { id: .None, channel: .None, self_overlap_ns: 0, speakers: [] } }
+
+priv fn Half.of(move recording: Recording) -> Half {
+    let Recording { id, channel, speakers, self_overlap_ns } = move recording
+    Half { id: .Some(id), channel: .Some(channel), self_overlap_ns, speakers }
+}
+
+/// Scores every pair and pools the totals.
+pub fn build_report(reference_file: str, hypothesis_file: str, move pairs: Vec<Pair>) -> Report {
+    let pooled = Tally.default()
+    let recordings: Vec<RecordingReport> = []
+    for pair in move pairs {
+        let (report, tally) = match move pair {
+            .Both { reference, hypothesis } => compare(Half.of(move reference), Half.of(move hypothesis)),
+            .SilentReference(hypothesis) => compare(Half.silent(), Half.of(move hypothesis)),
+            .SilentHypothesis(reference) => compare(Half.of(move reference), Half.silent()),
+        }
+        pooled.add(tally)
+        recordings.push(move report)
+    }
+    Report {
+        schema: SCHEMA.clone(),
+        reference_file: reference_file.clone(),
+        hypothesis_file: hypothesis_file.clone(),
+        settings: Settings { collar_ns: 0, score_overlap: true },
+        agrees: pooled.errors_ns() == 0,
+        totals: Totals.of(pooled),
+        recordings,
+    }
+}
+
+priv fn compare(move reference: Half, move hypothesis: Half) -> (RecordingReport, Tally) {
+    let said = move reference.speakers
+    let heard = move hypothesis.speakers
+    let result = score(said, heard)
+    let mapped_reference = [m.reference for m in result.matches]
+    let mapped_hypothesis = [m.hypothesis for m in result.matches]
+    let report = RecordingReport {
+        reference_id: move reference.id,
+        hypothesis_id: move hypothesis.id,
+        reference_channel: move reference.channel,
+        hypothesis_channel: move hypothesis.channel,
+        reference_self_overlap_ns: reference.self_overlap_ns,
+        hypothesis_self_overlap_ns: hypothesis.self_overlap_ns,
+        scores: Totals.of(result.tally),
+        mapping: [
+            MappedSpeaker {
+                reference: said[m.reference].label.clone(),
+                hypothesis: heard[m.hypothesis].label.clone(),
+                overlap_ns: m.overlap_ns,
+            } for m in result.matches
+        ],
+        unmapped_reference: [said[i].label.clone() for i in 0..said.len() if !mapped_reference.contains(i)],
+        unmapped_hypothesis: [heard[i].label.clone() for i in 0..heard.len() if !mapped_hypothesis.contains(i)],
+        discrepancies: [
+            Interval {
+                start_ns: d.start,
+                end_ns: d.end,
+                reference_speakers: [said[i].label.clone() for i in d.reference],
+                hypothesis_speakers: [heard[i].label.clone() for i in d.hypothesis],
+                missed: d.missed,
+                false_alarm: d.false_alarm,
+                confused: d.confused,
+            } for d in result.discrepancies
+        ],
+    }
+    (report, result.tally)
+}
+
+/// Writes the report for people, with exact times in seconds.
+pub fn render_text(report: Report) -> str {
+    let out = ""
+    for recording in report.recordings { push_recording(mut out, recording) }
+    if report.recordings.is_empty() { out.push("Neither file has any recordings\n") }
+    if report.recordings.len() > 1 {
+        out.push("All ${report.recordings.len()} recordings\n")
+        push_totals(mut out, report.totals)
+    }
+    out
+}
+
+priv fn push_recording(mut out: str, recording: RecordingReport) {
+    let left = recording.reference_id ?? "(silent)"
+    let right = recording.hypothesis_id ?? "(silent)"
+    if left == right { out.push("Recording $left\n") } else { out.push("Recording $left -> $right\n") }
+    push_totals(mut out, recording.scores)
+    if recording.reference_self_overlap_ns + recording.hypothesis_self_overlap_ns > 0 {
+        out.push("  Same-speaker overlap counted once: reference ${seconds_text(recording.reference_self_overlap_ns)} s, hypothesis ${seconds_text(recording.hypothesis_self_overlap_ns)} s\n")
+    }
+    out.push("  Speakers\n")
+    for m in recording.mapping {
+        out.push("    ${m.reference} -> ${m.hypothesis}  (${seconds_text(m.overlap_ns)} s together)\n")
+    }
+    for label in recording.unmapped_reference { out.push("    $label -> no match\n") }
+    for label in recording.unmapped_hypothesis { out.push("    no match -> $label\n") }
+    out.push("  Differences: ${recording.discrepancies.len()}\n")
+    for d in recording.discrepancies {
+        out.push("    ${seconds_text(d.start_ns)} - ${seconds_text(d.end_ns)}  ${kinds(d)}  ${speakers(d.reference_speakers)} -> ${speakers(d.hypothesis_speakers)}\n")
+    }
+    out.push("\n")
+}
+
+priv fn push_totals(mut out: str, t: Totals) {
+    let der = if t.reference_speech_ns == 0 { "undefined, the reference has no speech" } else { percent_text(t.error_ns, t.reference_speech_ns) }
+    out.push("  DER                $der\n")
+    push_time(mut out, "Reference speech", t.reference_speech_ns)
+    push_time(mut out, "Hypothesis speech", t.hypothesis_speech_ns)
+    push_time(mut out, "Correct", t.correct_ns)
+    push_time(mut out, "Missed", t.missed_ns)
+    push_time(mut out, "False alarm", t.false_alarm_ns)
+    push_time(mut out, "Confusion", t.confusion_ns)
+}
+
+priv fn push_time(mut out: str, name: str, ns: u64) {
+    out.push("  ")
+    std.text.push_pad_end(mut out, name, 19, std.text.Char(' '))
+    out.push("${seconds_text(ns)} s\n")
+}
+
+priv fn kinds(d: Interval) -> str {
+    let parts: Vec<str> = []
+    if d.missed > 0 { parts.push("missed ${d.missed}") }
+    if d.false_alarm > 0 { parts.push("false alarm ${d.false_alarm}") }
+    if d.confused > 0 { parts.push("confused ${d.confused}") }
+    std.text.join(parts, ", ")
+}
+
+priv fn speakers(labels: Vec<str>) -> str {
+    if labels.is_empty() { "silence" } else { std.text.join(labels, " + ") }
+}

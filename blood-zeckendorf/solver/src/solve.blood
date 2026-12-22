@@ -1,0 +1,94 @@
+/// Solves the whole game one row at a time, from the shortest words up
+namespace zeckendorf
+
+/// The outcome of one weight
+@derive(Eq)
+pub struct Outcome {
+    weight: Weight
+    states: u64
+    losses: u64
+    /// Winning first moves. Opening `i` merges the ones at positions `i` and `i + 1`, counted from one
+    openings: Vec<u64>
+    sampled: u64
+}
+
+/// `[1, 2, 3]`
+pub fn list(xs: Vec<u64>) -> str {
+    let texts: Vec<str> = ["$x" for x in xs]
+    let body = std.text.join(texts, ", ")
+    "[$body]"
+}
+
+/// The player who wins from the start, one or two
+pub fn Outcome.winner(o: Outcome) -> u64 { if o.openings.is_empty() { 2 } else { 1 } }
+
+pub fn Outcome.line(o: Outcome) -> str {
+    "n=${o.weight.raw()} winner=${o.winner()} states=${o.states} losses=${o.losses} openings=${list(o.openings)} sampled=${o.sampled}\n"
+}
+
+/// The openings that leave a loss, read from the row of words with a single two
+priv fn openings(weight: Weight, row: Row) -> Vec<u64> {
+    // a two at position i has rank weight - 1 - i, since a later two makes a smaller word
+    [i for i in 1..weight if row.loses(weight - 1 - i)]
+}
+
+/// A game in progress. It keeps the two rows the next one needs, so memory follows the largest pair
+pub struct Solver {
+    priv counts: Counts
+    priv plans: Plans
+    priv audit: Audit
+    priv schedule: Schedule
+    priv scope: Scope
+    priv length: u64
+    priv shorter: Row
+    priv current: Row
+    priv outcome: Outcome
+}
+
+/// Prepares the plans for `weight`. No row is labeled yet
+pub fn Solver.new(weight: Weight, schedule: Schedule, scope: Scope) -> Solver {
+    let counts = Counts.new(weight)
+    let plans = Plans.new(counts, weight)
+    Solver {
+        counts, plans, schedule, scope
+        audit: Audit.new(weight)
+        length: 0
+        shorter: Row.zeroed(0)
+        current: Row.zeroed(0)
+        outcome: Outcome { weight, states: 0, losses: 0, openings: [], sampled: 0 }
+    }
+}
+
+/// Labels and checks the next longer row. Returns false once every length is done
+pub fn Solver.advance(mut s: Solver) -> bool needs { std.tasks.Tasks } fails { WrongLabel } {
+    let weight = s.outcome.weight
+    if s.length == weight { return false }
+    s.length += 1
+    let count = s.counts.words(weight, s.length)
+    assert s.audit.count(s.length) == count
+    // the row two shorter is freed here, before the new row is allocated
+    s.shorter = std.mem.replace(mut s.current, Row.zeroed(0))
+    s.current = label_row(s.plans, s.length, s.shorter, count, s.schedule)
+    s.outcome.sampled += s.audit.check(s.length, s.shorter, s.current, s.scope)?
+    s.outcome.states += count
+    s.outcome.losses += s.current.losses()
+    if s.length + 1 == weight { s.outcome.openings = openings(weight, s.current) }
+    true
+}
+
+/// The row [[Solver.advance]] labeled last
+pub fn Solver.row(s: Solver) -> view Row { s.current }
+
+/// The outcome, once every row is labeled
+pub fn Solver.finish(move s: Solver) -> Outcome {
+    // the last row holds only the start, which loses exactly when no opening wins
+    assert s.length == s.outcome.weight && s.current.loses(0) == s.outcome.openings.is_empty()
+    s.outcome
+}
+
+/// Solves `weight` and keeps only the outcome
+pub fn solve(weight: Weight, schedule: Schedule) -> Outcome needs { std.tasks.Tasks } fails { WrongLabel } {
+    let solver = Solver.new(weight, schedule, .Sample)
+    while solver.advance()? {}
+    solver.finish()
+}

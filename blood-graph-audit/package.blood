@@ -1,0 +1,8 @@
+/// `blood-graph-audit`: checks whether a view or symmetry reduction hides behavior in a finite
+/// JSON transition graph. Exit 0 sound within bound, 1 unsafe, 2 could not audit, 3 incomplete.
+Package {
+    name: "blood-graph-audit"
+    src: "src"
+    entry: "blood_graph_audit.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

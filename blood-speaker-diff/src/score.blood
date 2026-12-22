@@ -1,0 +1,182 @@
+namespace speaker_diff
+
+/// Speech time by outcome, summed over speakers.
+///
+/// `reference = correct + missed + confusion` and `hypothesis = correct + false_alarm + confusion`.
+@derive(Copy, Eq, Show, Default)
+pub struct Tally {
+    pub reference_ns: u64
+    pub hypothesis_ns: u64
+    pub correct_ns: u64
+    pub missed_ns: u64
+    pub false_alarm_ns: u64
+    pub confusion_ns: u64
+}
+
+/// Missed speech, false alarm and confusion together.
+pub fn Tally.errors_ns(t: Tally) -> u64 { t.missed_ns + t.false_alarm_ns + t.confusion_ns }
+
+/// Diarization error rate, or `.None` when the reference has no speech to divide by.
+pub fn Tally.der(t: Tally) -> Option<f64> {
+    if t.reference_ns == 0 { return .None }
+    .Some(t.errors_ns().to_f64() / t.reference_ns.to_f64())
+}
+
+/// Adds another tally, for totals over recordings.
+pub fn Tally.add(mut t: Tally, other: Tally) {
+    t.reference_ns += other.reference_ns
+    t.hypothesis_ns += other.hypothesis_ns
+    t.correct_ns += other.correct_ns
+    t.missed_ns += other.missed_ns
+    t.false_alarm_ns += other.false_alarm_ns
+    t.confusion_ns += other.confusion_ns
+}
+
+/// A reference speaker matched to a hypothesis speaker, as indexes into each speaker list.
+@derive(Copy, Eq, Show)
+pub struct Match {
+    pub reference: u64
+    pub hypothesis: u64
+    /// Time both speak, always above zero
+    pub overlap_ns: u64
+}
+
+/// The longest stretch around one disagreement during which no speaker starts or stops.
+@derive(Eq, Show)
+pub struct Discrepancy {
+    pub start: Nanos
+    pub end: Nanos
+    /// Reference speakers talking, as indexes
+    pub reference: Vec<u64>
+    /// Hypothesis speakers talking, as indexes
+    pub hypothesis: Vec<u64>
+    /// Speakers missed, falsely added and confused throughout the stretch
+    pub missed: u64
+    pub false_alarm: u64
+    pub confused: u64
+}
+
+/// The full comparison of one recording.
+pub struct Score {
+    pub matches: Vec<Match>
+    pub tally: Tally
+    pub discrepancies: Vec<Discrepancy>
+}
+
+priv struct Slice {
+    start: Nanos
+    end: Nanos
+    reference: Vec<u64>
+    hypothesis: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv enum Side {
+    Reference
+    Hypothesis
+}
+
+@derive(Copy)
+priv struct Edge {
+    at: Nanos
+    side: Side
+    speaker: u64
+    starts: bool
+}
+
+/// Compares two speaker lists with no collar and with overlapped speech scored.
+pub fn score(reference: Vec<Speaker>, hypothesis: Vec<Speaker>) -> Score {
+    let slices = slice_timeline(reference, hypothesis)
+    let weights: Vec<Vec<i64>> = [[0 for _ in 0..hypothesis.len()] for _ in 0..reference.len()]
+    for slice in slices {
+        let length = (slice.end - slice.start).to_i64()
+        for r in slice.reference {
+            for h in slice.hypothesis { weights[r][h] += length }
+        }
+    }
+    let partner = best_pairs(weights, hypothesis.len())
+    let matches: Vec<Match> = []
+    for r in 0..partner.len() {
+        if partner[r] is .Some(h) {
+            matches.push(Match { reference: r, hypothesis: h, overlap_ns: weights[r][h].to_u64() })
+        }
+    }
+
+    let tally = Tally.default()
+    let discrepancies: Vec<Discrepancy> = []
+    for slice in move slices {
+        let length: u64 = slice.end - slice.start
+        let said = slice.reference.len()
+        let heard = slice.hypothesis.len()
+        let correct: u64 = 0
+        for r in slice.reference {
+            if partner[r] is .Some(h) && slice.hypothesis.contains(h) { correct += 1 }
+        }
+        let paired = std.num.min(said, heard)
+        let missed = said - paired
+        let false_alarm = heard - paired
+        let confused = paired - correct
+        tally.add(Tally {
+            reference_ns: said * length,
+            hypothesis_ns: heard * length,
+            correct_ns: correct * length,
+            missed_ns: missed * length,
+            false_alarm_ns: false_alarm * length,
+            confusion_ns: confused * length,
+        })
+        if missed + false_alarm + confused > 0 {
+            let Slice { start, end, reference: talking, hypothesis: claimed } = move slice
+            discrepancies.push(Discrepancy {
+                start, end, reference: talking, hypothesis: claimed, missed, false_alarm, confused,
+            })
+        }
+    }
+    Score { matches, tally, discrepancies }
+}
+
+/// Cuts the timeline wherever any speaker starts or stops, and drops stretches where both are silent.
+priv fn slice_timeline(reference: Vec<Speaker>, hypothesis: Vec<Speaker>) -> Vec<Slice> {
+    let edges: Vec<Edge> = []
+    push_edges(mut edges, .Reference, reference)
+    push_edges(mut edges, .Hypothesis, hypothesis)
+    edges.sort_by { a, b => time_order(a.at, b.at) }
+
+    let slices: Vec<Slice> = []
+    let talking: Vec<u64> = []
+    let claimed: Vec<u64> = []
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        if i > 0 && edge.at > edges[i - 1].at && (!talking.is_empty() || !claimed.is_empty()) {
+            slices.push(Slice {
+                start: edges[i - 1].at,
+                end: edge.at,
+                reference: talking.clone(),
+                hypothesis: claimed.clone(),
+            })
+        }
+        match edge.side {
+            .Reference => toggle(mut talking, edge),
+            .Hypothesis => toggle(mut claimed, edge),
+        }
+    }
+    slices
+}
+
+priv fn push_edges(mut edges: Vec<Edge>, side: Side, speakers: Vec<Speaker>) {
+    for speaker in 0..speakers.len() {
+        for span in speakers[speaker].spans {
+            edges.push(Edge { at: span.start, side, speaker, starts: true })
+            edges.push(Edge { at: span.end, side, speaker, starts: false })
+        }
+    }
+}
+
+/// Keeps the active speakers sorted. A speaker's spans never touch, so each edge changes the list.
+priv fn toggle(mut active: Vec<u64>, edge: Edge) {
+    if edge.starts {
+        active.push(edge.speaker)
+        active.sort()
+    } else {
+        active.retain { speaker => speaker != edge.speaker }
+    }
+}

@@ -1,0 +1,215 @@
+/// The ordered Zeckendorf game: its parts, its legal moves and the order of its positions.
+namespace replay;
+
+/// The weights the certificate format covers. Above 54 a position could use the part 55
+pub type Weight = u64 where self >= 1 && self <= 54;
+
+/// The Fibonacci parts, ascending. A position of a legal weight only uses the first `PART_COUNT`.
+/// The last one lets the move on every pair be named, even on pairs too heavy to occur
+const PARTS: [u64; 9] = [1, 2, 3, 5, 8, 13, 21, 34, 55];
+const PART_COUNT: u64 = 8;
+
+/// One more than the largest weight, the side of the counting tables
+const SIDE: u64 = 55;
+
+/// The legal move on two neighbours. Parts are named by their index in `PARTS`
+@derive(Copy, Eq)
+pub enum Move {
+    /// The pair is already in order and cannot merge
+    None,
+    /// A larger part before a smaller one trades places with it
+    Swap,
+    /// The two parts become the single part `into`
+    Merge { into: u64 },
+    /// Two equal parts become `low` then `high`
+    Split { low: u64, high: u64 },
+}
+
+/// The index of `value` among the parts
+priv fn part_index(value: u64) -> Option<u64> {
+    for i in 0..PARTS.len() {
+        if PARTS[i] == value { return .Some(i) }
+    }
+    .None
+}
+
+/// Unwraps an index the mathematics guarantees, and stops the program if it is missing.
+priv fn known(index: Option<u64>) -> u64 {
+    assert index is .Some(_)
+    index ?? 0
+}
+
+/// Derives the move on neighbours `a` and `b` from the values of the parts alone.
+///
+/// A decreasing pair may only be exchanged, even when its sum is a Fibonacci number.
+priv fn derive_move(a: u64, b: u64) -> Move {
+    let left = PARTS[a]
+    let right = PARTS[b]
+    if left > right { return .Swap }
+    if part_index(left + right) is .Some(into) { return .Merge(into) }
+    if left < right { return .None }
+    // F(k) + F(k) = F(k-2) + F(k+1) for every part above one
+    .Split { low: known(part_index(left + right - PARTS[a + 1])), high: a + 1 }
+}
+
+/// Counts of compositions, which fix where each position sits in its row
+pub struct Order {
+    priv weight: u64,
+    /// `ways[left * SIDE + mass]` words of `left` parts have total `mass`
+    priv ways: Vec<u64>,
+    /// Words of `left + 1` parts and total `mass` whose first part is below a given one
+    priv below: Vec<u64>,
+    priv moves: Vec<Move>,
+}
+
+priv fn cell(left: u64, mass: u64) -> u64 { left * SIDE + mass }
+
+/// Builds the tables for positions of total `weight`.
+pub fn Order.new(weight: Weight) -> Order {
+    let n: u64 = weight
+    let ways = [0u64 for _ in 0..SIDE * SIDE]
+    ways[cell(0, 0)] = 1
+    for left in 1..n + 1 {
+        for mass in left..n + 1 {
+            let total: u64 = 0
+            for i in 0..PART_COUNT {
+                if PARTS[i] <= mass { total += ways[cell(left - 1, mass - PARTS[i])] }
+            }
+            ways[cell(left, mass)] = total
+        }
+    }
+    let below = [0u64 for _ in 0..SIDE * SIDE * PART_COUNT]
+    for left in 0..n {
+        for mass in 0..n + 1 {
+            let total: u64 = 0
+            for i in 0..PART_COUNT {
+                below[cell(left, mass) * PART_COUNT + i] = total
+                if PARTS[i] <= mass { total += ways[cell(left, mass - PARTS[i])] }
+            }
+        }
+    }
+    let moves = [derive_move(i / PART_COUNT, i % PART_COUNT) for i in 0..PART_COUNT * PART_COUNT]
+    Order { weight: n, ways, below, moves }
+}
+
+/// How many positions have exactly `length` parts.
+pub fn Order.row_size(o: Order, length: u64) -> u64 { o.ways[cell(length, o.weight)] }
+
+/// The bytes row `length` takes in a certificate: whole 64-bit words, none when it is empty.
+pub fn Order.row_bytes(o: Order, length: u64) -> u64 { (o.row_size(length) + 63) / 64 * 8 }
+
+/// The exact size of a certificate of this weight.
+pub fn Order.file_bytes(o: Order) -> u64 {
+    let total: u64 = 0
+    for length in 1..o.weight + 1 { total += o.row_bytes(length) }
+    total
+}
+
+/// The words of `left` further parts and total `mass` that start below part `i`.
+@inline
+priv fn Order.skipped(o: Order, left: u64, mass: u64, i: u64) -> u64 {
+    o.below[cell(left, mass) * PART_COUNT + i]
+}
+
+/// A position reached by one move: its row and its rank there
+@derive(Copy, Eq)
+pub enum Child {
+    SameRow { rank: u64 },
+    RowBelow { rank: u64 },
+}
+
+/// A position and the running sums that rank all its children without rebuilding them.
+///
+/// Slot `i` of the last three describes the parts before position `i`.
+pub struct Position {
+    priv length: u64,
+    priv rank: u64,
+    priv parts: Vec<u64>,
+    /// The weight not used by the earlier parts
+    priv mass: Vec<u64>,
+    /// How many words of this length come before every word with this prefix
+    priv before: Vec<u64>,
+    /// The same count among words one part shorter
+    priv before_short: Vec<u64>,
+}
+
+/// The first position of a row that is not empty.
+pub fn Position.first(o: Order, length: u64) -> Position requires o.row_size(length) > 0 {
+    let p = Position {
+        length,
+        rank: 0,
+        parts: [0u64 for _ in 0..length],
+        mass: [0u64 for _ in 0..length + 1],
+        before: [0u64 for _ in 0..length + 1],
+        before_short: [0u64 for _ in 0..length + 1],
+    }
+    p.mass[0] = o.weight
+    p.fill(o, 0)
+    p
+}
+
+/// The smallest part from index `from` up that still leaves a completable word at position `i`.
+priv fn Position.next_part(p: Position, o: Order, i: u64, from: u64) -> Option<u64> {
+    let mass = p.mass[i]
+    for part in from..PART_COUNT {
+        if PARTS[part] > mass { return .None }
+        if o.ways[cell(p.length - 1 - i, mass - PARTS[part])] > 0 { return .Some(part) }
+    }
+    .None
+}
+
+/// Puts `part` at position `i` and extends the running sums over it.
+priv fn Position.place(mut p: Position, o: Order, i: u64, part: u64) {
+    let mass = p.mass[i]
+    let left = p.length - 1 - i
+    p.parts[i] = part
+    p.mass[i + 1] = mass - PARTS[part]
+    p.before[i + 1] = p.before[i] + o.skipped(left, mass, part)
+    if left > 0 { p.before_short[i + 1] = p.before_short[i] + o.skipped(left - 1, mass, part) }
+}
+
+/// Completes the word from position `from` with the smallest parts that fit.
+priv fn Position.fill(mut p: Position, o: Order, from: u64) {
+    for i in from..p.length {
+        p.place(o, i, known(p.next_part(o, i, 0)))
+    }
+    // the tables and the enumeration must agree on where this word sits
+    assert p.mass[p.length] == 0 && p.before[p.length] == p.rank
+}
+
+/// Steps to the next position of the row in order, or answers `false` at its end.
+pub fn Position.advance(mut p: Position, o: Order) -> bool {
+    let i = p.length
+    while i > 0 {
+        i -= 1
+        if p.next_part(o, i, p.parts[i] + 1) is .Some(part) {
+            p.rank += 1
+            p.place(o, i, part)
+            p.fill(o, i + 1)
+            return true
+        }
+    }
+    false
+}
+
+/// The position reached by the move on the parts at `i` and `i + 1`, if there is one.
+pub fn Position.child(p: Position, o: Order, i: u64) -> Option<Child> {
+    let a = p.parts[i]
+    let b = p.parts[i + 1]
+    let mass = p.mass[i]
+    // parts after the pair keep their share of the rank in either row
+    let tail = p.rank - p.before[i + 2]
+    let left = p.length - 2 - i
+    match o.moves[a * PART_COUNT + b] {
+        .None => .None,
+        .Swap => .Some(.SameRow(p.before[i] + pair_rank(o, left, mass, b, a) + tail)),
+        .Split { low, high } => .Some(.SameRow(p.before[i] + pair_rank(o, left, mass, low, high) + tail)),
+        .Merge(into) => .Some(.RowBelow(p.before_short[i] + o.skipped(left, mass, into) + tail)),
+    }
+}
+
+/// The rank that parts `a`, `b` add when `left` parts follow them and `mass` was free before.
+@inline
+priv fn pair_rank(o: Order, left: u64, mass: u64, a: u64, b: u64) -> u64 {
+    o.skipped(left + 1, mass, a) + o.skipped(left, mass - PARTS[a], b)
+}

@@ -1,0 +1,47 @@
+/// Whole games, against known results and the exhaustive audit
+namespace zeckendorf
+
+priv const WAVES: Schedule = .Parallel { min_row: 1 }
+
+/// Solves with every label audited and returns the certificate next to the outcome
+priv fn play(weight: Weight, schedule: Schedule, scope: Scope) -> (Outcome, Vec<u8>) needs { std.tasks.Tasks } fails { WrongLabel } {
+    let solver = Solver.new(weight, schedule, scope)
+    let bytes = std.bytes.Bytes.new()
+    while solver.advance()? {
+        each_chunk(solver.row(), { chunk => bytes.push_bytes(chunk) })
+    }
+    (solver.finish(), std.bytes.Bytes.into_vec(move bytes))
+}
+
+test "weight 4 matches the game worked out by hand" {
+    provide { std.tasks.PoolTasks } {
+        // only 1 3 and 1 2 1 lose
+        let expected: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let (outcome, bytes) = play(4, .Serial, .All)?
+        assert bytes == expected
+        assert outcome.line() == "n=4 winner=1 states=7 losses=2 openings=[2] sampled=7\n"
+    }
+}
+
+test "every label holds at each small weight, serial and in waves" {
+    provide { std.tasks.PoolTasks } {
+        for n in 1u64..=16 {
+            let weight = Weight(n)
+            let (serial, serial_bytes) = play(weight, .Serial, .All)?
+            let (waves, wave_bytes) = play(weight, WAVES, .All)?
+            assert serial == waves
+            assert serial_bytes == wave_bytes
+            assert serial.sampled == serial.states && serial.states == Size.of(weight).states
+            assert serial_bytes.len() == Size.of(weight).certificate_bytes
+        }
+    }
+}
+
+test "known winners and openings" {
+    provide { std.tasks.PoolTasks } {
+        assert solve(1, .Serial)?.line() == "n=1 winner=2 states=1 losses=1 openings=[] sampled=1\n"
+        assert solve(12, .Serial)?.openings == [4, 7, 10]
+        assert solve(18, WAVES)?.line() == "n=18 winner=2 states=55943 losses=11467 openings=[] sampled=10151\n"
+        assert solve(21, WAVES)?.line().starts_with("n=21 winner=1 states=380889 losses=71632 openings=[7] ")
+    }
+}

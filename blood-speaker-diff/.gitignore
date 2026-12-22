@@ -1,0 +1,7 @@
+.blood/
+/speaker-diff
+*.o
+# local recordings and their labels stay private, only the synthetic fixtures are tracked
+*.wav
+*.rttm
+!/fixtures/*.rttm

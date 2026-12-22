@@ -1,0 +1,40 @@
+namespace speaker_diff
+
+priv fn refusal(text: str) -> Option<TimeError> {
+    try {
+        let _ = parse_seconds(text)?
+        Option<TimeError>.None
+    } catch { e => .Some(e) }
+}
+
+test "seconds are read exactly" {
+    assert parse_seconds("0")? == 0
+    assert parse_seconds("12.030")? == 12_030_000_000
+    assert parse_seconds("0.000000001")? == 1
+    assert parse_seconds("1.50000000000000")? == 1_500_000_000
+    assert parse_seconds(".5")? == 500_000_000
+    assert parse_seconds("9000000")? == 9_000_000_000_000_000
+}
+
+test "times that are not exact plain decimals are refused" {
+    for text in ["", ".", "-1", "+1", "1e3", "nan", "inf", "1.2.3", "1,5", "<NA>"] { assert refusal(text) == .Some(.NotDecimal) }
+    assert refusal("0.0000000001") == .Some(.TooPrecise)
+    assert refusal("9000000.000000001") == .Some(.TooLarge)
+    assert refusal("99999999999999999999999999") == .Some(.TooLarge)
+}
+
+test "seconds and percentages print exactly" {
+    assert seconds_text(0) == "0.000"
+    assert seconds_text(12_030_000_000) == "12.030"
+    assert seconds_text(1_000_000_001) == "1.000000001"
+    assert percent_text(5, 13) == "38.4615%"
+    assert percent_text(2, 3) == "66.6667%"
+    assert percent_text(0, 7) == "0.0000%"
+    assert percent_text(3, 2) == "150.0000%"
+    assert percent_text(1, 1) == "100.0000%"
+    assert percent_text(21, 20) == "105.0000%"
+    assert percent_text(1_999_999_999, 1_000_000_000) == "200.0000%"
+    assert percent_text(20_000_000_000_000, 1) == "2000000000000000.0000%"
+    assert percent_text(2_000_000_000_000_000_000, 1) == "200000000000000000000.0000%"
+    assert percent_text(999_999_999_999_999_999, 1_000_000_000_000_000_000) == "100.0000%"
+}

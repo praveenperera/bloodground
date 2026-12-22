@@ -1,0 +1,308 @@
+/// Known witness counts for the regression graphs, partial evidence, and an exhaustive check of
+/// every three-state system against a separate oracle.
+namespace blood_graph_audit
+
+priv fn load(name: str) -> System needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    System.parse(std.sys.Fs.read("fixtures/$name.json")?)?
+}
+
+priv fn names(system: System, path: Vec<StateId>) -> Vec<str> {
+    [system.names[state.index].clone() for state in path]
+}
+
+/// The path of a violation, or no states when the invariant holds.
+priv fn violation(system: System, verdict: Verdict) -> Vec<str> {
+    match verdict {
+        .Holds => [],
+        .Violated { path } => names(system, path),
+    }
+}
+
+priv struct Known {
+    name: str
+    reached: u64
+    classes: u64
+    /// States on both witness paths of each finding.
+    depths: Vec<u64>
+    first_violation: Vec<str>
+}
+
+test "unsafe regression views have their known witnesses and hide a violation" {
+    provide { std.sys.SystemFs } {
+        let known: Vec<Known> = [
+            Known { name: "ViewInitCollapse", reached: 12, classes: 4, depths: [1, 1, 1, 2], first_violation: ["/\\ x = 0\n/\\ tag = \"c\""] },
+            Known { name: "ViewShared", reached: 17, classes: 2, depths: Vec.filled(15, 2), first_violation: ["x = 0", "x = 2"] },
+            Known { name: "view", reached: 3, classes: 2, depths: [2], first_violation: ["start", "x = 2"] },
+        ]
+        for k in known {
+            let system = load(k.name)?
+            let report = system.audit(.Some(k.reached))
+            assert report.status() == .Unsafe
+            assert report.reached == k.reached && report.classes == k.classes
+            let .Complete { findings, full, reduced } = report.outcome else { assert false; return }
+            assert findings.len() == k.depths.len()
+            for i in 0..findings.len() {
+                let f = findings[i]
+                assert f.reasons == [Reason.Invariant]
+                assert f.left.seen.holds && !f.right.seen.holds
+                assert f.left.path.len() == k.depths[i] && f.right.path.len() == k.depths[i]
+            }
+            assert names(system, findings[0].right.path) == k.first_violation
+            assert violation(system, full) == k.first_violation
+            assert reduced is .Holds
+        }
+    }
+}
+
+test "sound regression reductions pass exactly at their state count and not below" {
+    provide { std.sys.SystemFs } {
+        let known: Vec<(str, u64, u64)> = [("ViewPressure", 8, 1), ("SymAcross", 70, 24)]
+        for k in known {
+            let system = load(k.0)?
+            let report = system.audit(.Some(k.1))
+            assert report.status() == .SoundWithinBound
+            assert report.reached == k.1 && report.classes == k.2
+            assert system.audit(.None).status() == .SoundWithinBound
+            let capped = system.audit(.Some(k.1 - 1))
+            assert capped.status() == .Incomplete && capped.reached == k.1 - 1
+            assert capped.outcome is .Incomplete { gap: .CapHit, .. }
+        }
+    }
+}
+
+/// Four states where a generator swaps the two initial states 0 and 1.
+priv fn swapped(complete: bool, edges: str) -> System fails { Invalid } {
+    let text = """
+        {"complete": $complete, "init": [0, 1], "edges": [$edges],
+         "states": [{"name": "0", "holds": true}, {"name": "1", "holds": true},
+                    {"name": "2", "holds": true}, {"name": "3", "holds": true}],
+         "reduction": {"kind": "Symmetry", "generators": [[1, 0, 2, 3]]}}
+        """
+    System.parse(text)?
+}
+
+priv fn only_reasons(system: System) -> Vec<Reason> {
+    match system.audit(.None).outcome {
+        .Complete { findings, .. } => if findings.len() == 1 { findings[0].reasons.clone() } else { [] },
+        .Incomplete { .. } => [],
+    }
+}
+
+test "each difference in outgoing behavior has its own reason" {
+    let a = "{\"from\": 0, \"to\": 2, \"action\": \"A\"}"
+    assert only_reasons(swapped(true, a)?) == [Reason.Deadlock, .Successors, .EnabledActions]
+    assert only_reasons(swapped(true, "$a, {\"from\": 1, \"to\": 3, \"action\": \"A\"}")?) == [Reason.Successors]
+    assert only_reasons(swapped(true, "$a, {\"from\": 1, \"to\": 2, \"action\": \"B\"}")?) == [Reason.EnabledActions]
+    let crossed = "{\"from\": 0, \"to\": 3, \"action\": \"B\"}, {\"from\": 1, \"to\": 3, \"action\": \"A\"}, {\"from\": 1, \"to\": 2, \"action\": \"B\"}"
+    assert only_reasons(swapped(true, "$a, $crossed")?) == [Reason.ActionTargets]
+    let same = swapped(true, "$a, {\"from\": 1, \"to\": 2, \"action\": \"A\"}")?
+    assert same.audit(.None).status() == .SoundWithinBound
+}
+
+test "the same action targets reached through different states are no difference" {
+    let system = System.parse("""
+        {"complete": true, "init": [0, 1],
+         "states": [{"name": "0", "holds": true}, {"name": "1", "holds": true},
+                    {"name": "2", "holds": true}, {"name": "3", "holds": true}],
+         "edges": [{"from": 0, "to": 2, "action": "A"}, {"from": 0, "to": 3, "action": "B"},
+                   {"from": 1, "to": 2, "action": "B"}, {"from": 1, "to": 3, "action": "A"}],
+         "reduction": {"kind": "View", "keys": ["start", "start", "end", "end"]}}
+        """)?
+    let report = system.audit(.None)
+    assert report.reached == 4 && report.classes == 2
+    assert report.status() == .SoundWithinBound
+}
+
+test "unlabeled edges and a missing view member still compare successors" {
+    let a = "{\"from\": 0, \"to\": 2}"
+    assert only_reasons(swapped(true, a)?) == [Reason.Deadlock, .Successors]
+    assert swapped(true, "$a, {\"from\": 1, \"to\": 2, \"action\": null}")?.audit(.None).status() == .SoundWithinBound
+}
+
+test "partial input confirms only invariant differences" {
+    let system = swapped(false, "{\"from\": 0, \"to\": 2}")?
+    let report = system.audit(.None)
+    assert report.status() == .Incomplete
+    let .Incomplete { gap, confirmed, .. } = report.outcome else { assert false; return }
+    // an unlisted edge out of state 1 could remove this difference
+    assert gap == .PartialInput && confirmed.is_empty()
+
+    system.holds[1] = false
+    let .Incomplete { confirmed: found, reached, .. } = system.audit(.None).outcome else { assert false; return }
+    assert found.len() == 1 && found[0].reasons == [Reason.Invariant]
+    assert violation(system, reached) == ["1"]
+    assert system.audit(.Some(2)).outcome is .Incomplete { gap: .PartialInputAndCapHit, .. }
+}
+
+test "a cap keeps differences already seen but never reports unsafe or sound" {
+    let system = swapped(true, "{\"from\": 0, \"to\": 2}, {\"from\": 2, \"to\": 3}")?
+    let report = system.audit(.Some(3))
+    assert report.status() == .Incomplete
+    let .Incomplete { gap, confirmed, .. } = report.outcome else { assert false; return }
+    assert gap == .CapHit && confirmed.len() == 1
+    assert confirmed[0].reasons == [Reason.Deadlock, .Successors]
+}
+
+test "a violation that the reduction keeps is sound and still reported" {
+    let system = swapped(true, "{\"from\": 0, \"to\": 2}, {\"from\": 1, \"to\": 2}")?
+    system.holds[2] = false
+    let report = system.audit(.None)
+    assert report.status() == .SoundWithinBound
+    let .Complete { full, reduced, .. } = report.outcome else { assert false; return }
+    assert violation(system, full) == ["0", "2"]
+    assert violation(system, reduced) == ["0", "2"]
+}
+
+/// A three-state system as bits: edge `a -> b` is bit `3a + b` of `edges`.
+@derive(Copy)
+priv struct Small {
+    edges: u64
+    init: u64
+    holds: u64
+    keys: [u64; 3]
+}
+
+priv fn bit(mask: u64, i: u64) -> bool { mask >> i & 1 == 1 }
+
+priv fn Small.system(s: Small) -> System {
+    let init = [StateId { index: i } for i in 0..3 if bit(s.init, i)]
+    let edges = [
+        Edge { from: StateId { index: i / 3 }, to: StateId { index: i % 3 }, action: .None }
+        for i in 0..9 if bit(s.edges, i)
+    ]
+    let class: Vec<ClassId> = []
+    for i in 0..3 {
+        let low: u64 = 0
+        while s.keys[low] != s.keys[i] { low += 1 }
+        class.push(ClassId { index: low })
+    }
+    System {
+        names: ["0", "1", "2"],
+        holds: [bit(s.holds, i) for i in 0..3],
+        class,
+        actions: [],
+        graph: Graph.new(3, move init, move edges),
+        coverage: .Full,
+    }
+}
+
+/// The same system with states listed in the opposite order, so every tie breaks the other way.
+priv fn Small.reversed(s: Small) -> Small {
+    let edges: u64 = 0
+    let init: u64 = 0
+    let holds: u64 = 0
+    for i in 0..9 {
+        if bit(s.edges, i) { edges |= 1 << (8 - i) }
+    }
+    for i in 0..3 {
+        if bit(s.init, i) { init |= 1 << (2 - i) }
+        if bit(s.holds, i) { holds |= 1 << (2 - i) }
+    }
+    Small { edges, init, holds, keys: [s.keys[2], s.keys[1], s.keys[0]] }
+}
+
+/// States on a shortest path to `state`, or 0 when it is unreachable. A simple path has at most
+/// three states, so this reads the edges directly and shares nothing with the search.
+priv fn Small.distance(s: Small, state: u64) -> u64 {
+    if bit(s.init, state) { return 1 }
+    for a in 0..3 {
+        if bit(s.init, a) && bit(s.edges, 3 * a + state) { return 2 }
+    }
+    for a in 0..3 {
+        for m in 0..3 {
+            if bit(s.init, a) && bit(s.edges, 3 * a + m) && bit(s.edges, 3 * m + state) { return 3 }
+        }
+    }
+    0
+}
+
+/// Whether two reachable states share a class but differ in invariant or successor classes.
+priv fn Small.collapses(s: Small) -> bool {
+    for a in 0..3 {
+        for b in 0..3 {
+            if s.distance(a) == 0 || s.distance(b) == 0 || s.keys[a] != s.keys[b] { continue }
+            if bit(s.holds, a) != bit(s.holds, b) { return true }
+            for t in 0..3 {
+                if !bit(s.edges, 3 * a + t) { continue }
+                let matched = false
+                for u in 0..3 {
+                    if bit(s.edges, 3 * b + u) && s.keys[u] == s.keys[t] { matched = true }
+                }
+                if !matched { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `witness` starts at an initial state, follows edges, ends at a member of `class` and is
+/// as short as the oracle allows.
+priv fn Small.path_ok(s: Small, class: ClassId, path: Vec<StateId>) -> bool {
+    if path.is_empty() || !bit(s.init, path[0].index) { return false }
+    for i in 1..path.len() {
+        if !bit(s.edges, 3 * path[i - 1].index + path[i].index) { return false }
+    }
+    let end = path[path.len() - 1].index
+    s.keys[end] == s.keys[class.index] && path.len() == s.distance(end)
+}
+
+/// States on a violating path, or 0 when the invariant holds.
+priv fn violation_len(verdict: Verdict) -> u64 {
+    match verdict {
+        .Holds => 0,
+        .Violated { path } => path.len(),
+    }
+}
+
+@derive(Copy)
+priv struct Tally {
+    cases: u64
+    sound: u64
+    hidden: u64
+    wrong: u64
+}
+
+priv fn Tally.check(mut tally: Tally, s: Small) {
+    tally.cases += 1
+    let shortest: u64 = 0
+    for i in 0..3 {
+        let d = s.distance(i)
+        if d > 0 && !bit(s.holds, i) && (shortest == 0 || d < shortest) { shortest = d }
+    }
+    let sound = !s.collapses()
+    if sound { tally.sound += 1 }
+    let report = s.system().audit(.None)
+    match report.outcome {
+        .Incomplete { .. } => { tally.wrong += 1 }
+        .Complete { findings, full, reduced } => {
+            if findings.is_empty() != sound || violation_len(full) != shortest { tally.wrong += 1 }
+            // a sound reduction must find the violation at its true depth in any search order
+            if sound && violation_len(reduced) != shortest { tally.wrong += 1 }
+            if full is .Violated(_) && reduced is .Holds { tally.hidden += 1 }
+            for f in findings {
+                if !s.path_ok(f.class, f.left.path) || !s.path_ok(f.class, f.right.path) { tally.wrong += 1 }
+            }
+        }
+    }
+}
+
+test "every three-state system agrees with the oracle in both state orders" {
+    let views: Vec<[u64; 3]> = [[0, 1, 2], [0, 0, 1], [0, 1, 0], [0, 1, 1], [0, 0, 0]]
+    let tally = Tally { cases: 0, sound: 0, hidden: 0, wrong: 0 }
+    for edges in 0..512 {
+        for init in 1..8 {
+            for holds in 0..8 {
+                for keys in views {
+                    let s = Small { edges, init, holds, keys }
+                    tally.check(s)
+                    tally.check(s.reversed())
+                }
+            }
+        }
+    }
+    assert tally.cases == 286_720
+    assert tally.wrong == 0
+    // both answers must be common enough for the comparison to mean something
+    assert tally.sound > 50_000 && tally.sound < 236_000
+    assert tally.hidden > 1_000
+}

@@ -1,0 +1,83 @@
+/// The command line
+namespace zeckendorf
+
+priv const USAGE: str = "usage: zeckendorf size N | solve [--serial] N [new-file] | replies N verified-file"
+
+/// Rows below this size are faster on one thread
+priv const PARALLEL_ROW: u64 = 2_000_000
+
+/// What was wrong with the arguments
+@derive(Eq)
+pub struct Usage { message: str }
+
+/// One parsed request
+@derive(Eq)
+pub enum Command {
+    Size(Weight)
+    Solve { weight: Weight, schedule: Schedule, file: Option<str> }
+    Replies { weight: ReplyWeight, file: str }
+}
+
+priv fn number(text: str) -> u64 fails { Usage } {
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail Usage { message: "not a whole number: $text" }
+        std.Overflow => fail Usage { message: "number too large: $text" }
+    }
+}
+
+priv fn weight(text: str) -> Weight fails { Usage } {
+    let .Some(n) = Weight.check(number(text)?) else { fail Usage { message: "N must be from 1 to 54" } }
+    n
+}
+
+pub fn Command.parse(args: Vec<str>) -> Command fails { Usage } {
+    if args.is_empty() { fail Usage { message: USAGE } }
+    let serial = args.len() > 1 && args[0] == "solve" && args[1] == "--serial"
+    let schedule: Schedule = if serial { .Serial } else { .Parallel { min_row: PARALLEL_ROW } }
+    let rest: Vec<str> = args.slice(if serial { 2 } else { 1 }, args.len())
+    if args[0] == "size" && rest.len() == 1 {
+        .Size(weight(rest[0])?)
+    } else if args[0] == "solve" && rest.len() == 1 {
+        .Solve { weight: weight(rest[0])?, schedule, file: .None }
+    } else if args[0] == "solve" && rest.len() == 2 {
+        .Solve { weight: weight(rest[0])?, schedule, file: .Some(rest[1].clone()) }
+    } else if args[0] == "replies" && rest.len() == 2 {
+        let .Some(n) = ReplyWeight.check(number(rest[0])?) else { fail Usage { message: "N must be from 3 to 54" } }
+        .Replies { weight: n, file: rest[1].clone() }
+    } else {
+        fail Usage { message: USAGE }
+    }
+}
+
+/// Runs one command and returns the line it reports
+pub fn Command.run(c: Command) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, WrongLabel, BadCertificate } {
+    match c {
+        .Size(weight) => Size.of(weight).line()
+        .Solve { weight, schedule, file } => match file {
+            .Some(path) => save(weight, schedule, path)?.line()
+            .None => solve(weight, schedule)?.line()
+        }
+        .Replies { weight, file } => load_replies(weight, file)?.line()
+    }
+}
+
+priv fn refuse(message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let line = Command.parse(std.os.args())?.run()?
+            std.sys.Stdio.write_out(line)?
+            0
+        } catch {
+            Usage { message } => refuse(message, 2)
+            WrongLabel { length, rank } => refuse("solver error: wrong label at length $length rank $rank", 1)
+            BadCertificate.WrongLength { expected, found } => refuse("expected a certificate of $expected bytes, found $found", 1)
+            BadCertificate.InconsistentTail => refuse("inconsistent final rows", 1)
+            e => refuse("$e", 1)
+        }
+    }
+}

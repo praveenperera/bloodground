@@ -1,0 +1,77 @@
+namespace speaker_diff
+
+const FAR: i64 = 9_000_000_000_000_000_000
+
+/// Best one-to-one choice of columns for rows, by total weight.
+///
+/// Returns each row's column, or `.None` where the row has no positive weight to add. Runs the
+/// Hungarian algorithm with integer potentials in O(rows^2 * columns) on the shorter side, so no
+/// rounding can change the answer.
+pub fn best_pairs(weights: Vec<Vec<i64>>, columns: u64) -> Vec<Option<u64>> {
+    let rows = weights.len()
+    let chosen: Vec<Option<u64>> = [Option<u64>.None for _ in 0..rows]
+    if rows == 0 || columns == 0 { return chosen }
+    if rows <= columns {
+        let row_of = assign_wide(weights, columns)
+        for column in 0..columns {
+            if row_of[column] is .Some(row) && weights[row][column] > 0 { chosen[row] = .Some(column) }
+        }
+    } else {
+        let turned: Vec<Vec<i64>> = [[weights[row][column] for row in 0..rows] for column in 0..columns]
+        let column_of = assign_wide(turned, rows)
+        for row in 0..rows {
+            if column_of[row] is .Some(column) && weights[row][column] > 0 { chosen[row] = .Some(column) }
+        }
+    }
+    chosen
+}
+
+/// Assigns every row of a matrix that has at least as many columns as rows, and returns each
+/// column's row.
+priv fn assign_wide(weights: Vec<Vec<i64>>, columns: u64) -> Vec<Option<u64>> requires weights.len() <= columns {
+    let rows = weights.len()
+    // slot 0 stands for "no row" and "no column", as in the usual 1-based form
+    let row_potential: Vec<i64> = [0 for _ in 0..rows + 1]
+    let column_potential: Vec<i64> = [0 for _ in 0..columns + 1]
+    let row_at: Vec<u64> = [0 for _ in 0..columns + 1]
+    let previous: Vec<u64> = [0 for _ in 0..columns + 1]
+    for row in 1..=rows {
+        row_at[0] = row
+        let current: u64 = 0
+        let shortest: Vec<i64> = [FAR for _ in 0..columns + 1]
+        let visited: Vec<bool> = [false for _ in 0..columns + 1]
+        while row_at[current] != 0 {
+            visited[current] = true
+            let from = row_at[current]
+            let step = FAR
+            let next: u64 = 0
+            for column in 1..=columns {
+                if visited[column] { continue }
+                let reduced = -weights[from - 1][column - 1] - row_potential[from] - column_potential[column]
+                if reduced < shortest[column] {
+                    shortest[column] = reduced
+                    previous[column] = current
+                }
+                if shortest[column] < step {
+                    step = shortest[column]
+                    next = column
+                }
+            }
+            for column in 0..=columns {
+                if visited[column] {
+                    row_potential[row_at[column]] += step
+                    column_potential[column] -= step
+                } else {
+                    shortest[column] -= step
+                }
+            }
+            current = next
+        }
+        while current != 0 {
+            let before = previous[current]
+            row_at[current] = row_at[before]
+            current = before
+        }
+    }
+    [if row_at[column] == 0 { Option<u64>.None } else { Option<u64>.Some(row_at[column] - 1) } for column in 1..=columns]
+}

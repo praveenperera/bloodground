@@ -1,0 +1,155 @@
+/// Reading and checking a certificate, one row at a time.
+namespace replay;
+
+/// The player who wins with best play
+@derive(Copy, Eq)
+pub enum Player { One, Two }
+
+/// Why a file is not the certificate of its weight
+@derive(Copy, Eq)
+pub enum Rejected {
+    NotRegular,
+    Size { expected: u64, actual: u64 },
+    /// The file changed length while it was being read
+    Changed,
+    Padding { length: u64 },
+    Label { length: u64, rank: u64, claimed_loss: bool },
+}
+
+/// Whether bit `at` is set, counting from the low bit of the first byte.
+@inline
+priv fn bit_at(bytes: [u8], at: u64) -> bool { (bytes[at / 8].to_u64() >> (at % 8)) & 1 != 0 }
+
+/// One row whose size and padding have been checked
+struct Row {
+    priv bits: std.bytes.Bytes,
+    priv size: u64,
+}
+
+/// The row before the first, which holds no positions.
+priv fn Row.none() -> Row { Row { bits: std.bytes.Bytes.new(), size: 0 } }
+
+/// Reads row `length` at offset `at` and checks its padding.
+priv fn Row.read(o: Order, file: std.os.Fd, at: u64, length: u64) -> Row needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let want = o.row_bytes(length)
+    let size = o.row_size(length)
+    let bits = std.bytes.Bytes.with_capacity(want)
+    if want > 0 && std.sys.Fs.read_at(file, at, want, mut bits)? != want { fail Rejected.Changed }
+    for bit in size..want * 8 {
+        if bit_at(bits, bit) { fail Rejected.Padding(length) }
+    }
+    Row { bits, size }
+}
+
+/// Whether the file calls the position at `rank` a loss for the player to move.
+@inline
+priv fn Row.is_loss(r: Row, rank: u64) -> bool {
+    assert rank < r.size
+    bit_at(r.bits, rank)
+}
+
+/// What a complete replay established
+@derive(Eq)
+pub struct Report {
+    weight: u64,
+    positions: u64,
+    losses: u64,
+    /// One-based first moves that leave the opponent a lost position
+    openings: Vec<u64>,
+}
+
+/// The winner: player one exactly when some first move wins.
+pub fn Report.winner(r: Report) -> Player { if r.openings.is_empty() { .Two } else { .One } }
+
+/// The report in the line format of the Rust replay program.
+pub fn Report.line(r: Report) -> str {
+    let winner = match r.winner() { .One => 1u64, .Two => 2u64 }
+    let openings = std.text.join([std.text.show(i) for i in r.openings], ", ")
+    "verified n=${r.weight} winner=$winner states=${r.positions} losses=${r.losses} openings=[$openings]\n"
+}
+
+/// Whether a child is marked as a loss in the row it belongs to.
+@inline
+priv fn child_is_loss(c: Child, row: Row, shorter: Row) -> bool {
+    match c {
+        .SameRow(rank) => row.is_loss(rank),
+        .RowBelow(rank) => shorter.is_loss(rank),
+    }
+}
+
+/// Checks every label of a row against all moves of its position and counts the losses.
+///
+/// The rule applied to every position is that it is a loss exactly when no move reaches a loss.
+/// Play always ends: a merge shortens the word, a split raises the sum of squares at the same
+/// length, and a swap removes an inversion. So only the true labels satisfy the rule everywhere.
+priv fn check_row(o: Order, length: u64, row: Row, shorter: Row) -> u64 fails { Rejected } {
+    if row.size == 0 { return 0 }
+    let p = Position.first(o, length)
+    let losses: u64 = 0
+    for rank in 0..row.size {
+        let wins = for i in 0..length - 1 {
+            if p.child(o, i) is .Some(c) && child_is_loss(c, row, shorter) { break true }
+        } else { false }
+        let claimed_loss = row.is_loss(rank)
+        if claimed_loss == wins { fail Rejected.Label { length, rank, claimed_loss } }
+        if claimed_loss { losses += 1 }
+        // the enumeration must end exactly where the counts say the row does
+        assert p.advance(o) == (rank + 1 < row.size)
+    }
+    losses
+}
+
+/// Checks the open certificate `file` against `weight`: its size, every label, all padding.
+priv fn check_open(weight: Weight, file: std.os.Fd) -> Report needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    let o = Order.new(weight)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if stat.kind != std.sys.FileKind.File { fail Rejected.NotRegular }
+    let expected = o.file_bytes()
+    // the exact size is known, so refuse it before allocating for a row that is not there
+    if stat.len != expected { fail Rejected.Size { expected, actual: stat.len } }
+    let n: u64 = weight
+    let at: u64 = 0
+    let positions: u64 = 0
+    let losses: u64 = 0
+    let shorter = Row.none()
+    let openings: Vec<u64> = []
+    for length in 1..n + 1 {
+        let row = Row.read(o, file, at, length)?
+        losses += check_row(o, length, row, shorter)?
+        at += o.row_bytes(length)
+        positions += row.size
+        if length == n {
+            // the start of the game is the only word of n parts
+            let start = Position.first(o, n)
+            for i in 0..n - 1 {
+                if start.child(o, i) is .Some(c) && child_is_loss(c, row, shorter) { openings.push(i + 1) }
+            }
+        }
+        shorter = move row
+    }
+    let extra = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(file, at, 1, mut extra)? != 0 { fail Rejected.Changed }
+    Report { weight: n, positions, losses, openings }
+}
+
+/// Checks the certificate at `path` for `weight`.
+pub fn check_file(weight: Weight, path: std.path.OsPath) -> Report needs { std.sys.Fs } fails { std.sys.IoError, Rejected } {
+    // a pipe with no writer must be refused rather than waited for
+    let file = std.sys.Fs.open_os(path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    check_open(weight, file)?
+}
+
+/// Explains a rejection to the user.
+pub fn Rejected.message(r: Rejected) -> str {
+    match r {
+        .NotRegular => "not a regular file",
+        .Size { expected, actual } => "wrong size: expected $expected bytes, found $actual",
+        .Changed => "the file changed while it was read",
+        .Padding(length) => "nonzero padding after length $length",
+        .Label { length, rank, claimed_loss } => {
+            let claim = if claimed_loss { "loss" } else { "win" }
+            "wrong label at length $length rank $rank: marked as a $claim"
+        },
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "complete": true,
+  "states": [
+    {"name": "start", "holds": true},
+    {"name": "x = 1", "holds": true},
+    {"name": "x = 2", "holds": false}
+  ],
+  "init": [0],
+  "edges": [
+    {"from": 0, "to": 1, "action": "Next"},
+    {"from": 0, "to": 2, "action": "Next"}
+  ],
+  "reduction": {"kind": "View", "keys": ["zero", "positive", "positive"]}
+}

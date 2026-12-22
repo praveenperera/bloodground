@@ -1,0 +1,100 @@
+/// How many words each sum and length has, which fixes every rank
+namespace zeckendorf
+
+/// Word counts for every sum and length up to one weight
+pub struct Counts {
+    priv ways: Vec<u64>
+    priv before: Vec<u64>
+}
+
+priv fn cell(sum: u64, length: u64) -> u64 { sum * SPAN + length }
+
+pub fn Counts.new(weight: Weight) -> Counts {
+    let ways: Vec<u64> = [0 for _ in 0..SPAN * SPAN]
+    let before: Vec<u64> = [0 for _ in 0..SPAN * SPAN * PART_COUNT]
+    ways[cell(0, 0)] = 1
+    for sum in 1..=weight {
+        for length in 1..=sum {
+            let total: u64 = 0
+            for part in Part.within(sum) {
+                before[cell(sum, length) * PART_COUNT + part.index()] = total
+                total += ways[cell(sum - part.value(), length - 1)]
+            }
+            ways[cell(sum, length)] = total
+        }
+    }
+    Counts { ways, before }
+}
+
+/// The number of words with this sum and length
+pub fn Counts.words(c: Counts, sum: u64, length: u64) -> u64 { c.ways[cell(sum, length)] }
+
+/// The number of words with this sum and length whose first part is smaller than `first`
+pub fn Counts.smaller(c: Counts, sum: u64, length: u64, first: Part) -> u64 {
+    c.before[cell(sum, length) * PART_COUNT + first.index()]
+}
+
+/// The lexicographic rank of `word` among the words with its sum and length
+pub fn Counts.rank(c: Counts, sum: u64, word: Vec<Part>) -> u64 {
+    let rest = sum
+    let rank: u64 = 0
+    for i in 0..word.len() {
+        rank += c.smaller(rest, word.len() - i, word[i])
+        rest -= word[i].value()
+    }
+    assert rest == 0
+    rank
+}
+
+/// The word at `rank` among the words with this sum and length
+pub fn Counts.word(c: Counts, sum: u64, length: u64, rank: u64) -> Vec<Part> {
+    let rest = sum
+    let skip = rank
+    let word: Vec<Part> = []
+    for i in 0..length {
+        let left = length - i - 1
+        for part in Part.within(rest) {
+            let count = c.words(rest - part.value(), left)
+            if skip < count {
+                word.push(part)
+                rest -= part.value()
+                break
+            }
+            skip -= count
+        }
+    }
+    assert word.len() == length && rest == 0
+    word
+}
+
+/// The bytes one certificate row of `count` labels takes
+pub fn row_bytes(count: u64) -> u64 { (count + 63) / 64 * 8 }
+
+/// What solving one weight will cost
+@derive(Copy, Eq)
+pub struct Size {
+    weight: Weight
+    states: u64
+    table_bytes: u64
+    certificate_bytes: u64
+}
+
+/// Computes the size of the game without solving it
+pub fn Size.of(weight: Weight) -> Size {
+    let counts = Counts.new(weight)
+    let size = Size { weight, states: 0, table_bytes: 0, certificate_bytes: 0 }
+    let shorter: u64 = 0
+    for length in 1..=weight {
+        let count = counts.words(weight, length)
+        let bytes = row_bytes(count)
+        size.states += count
+        size.certificate_bytes += bytes
+        size.table_bytes = std.num.max(size.table_bytes, shorter + bytes)
+        shorter = bytes
+    }
+    size
+}
+
+pub fn Size.line(s: Size) -> str {
+    "n=${s.weight.raw()} states=${s.states} table_bytes=${s.table_bytes} certificate_bytes=${s.certificate_bytes}\n"
+}

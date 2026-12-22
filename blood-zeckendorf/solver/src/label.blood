@@ -1,0 +1,166 @@
+/// Labels one row from the row one part shorter
+namespace zeckendorf
+
+/// How to schedule the work of one row
+@derive(Copy, Eq)
+pub enum Schedule {
+    Serial
+    /// Spread rows with at least `min_row` labels over the task pool
+    Parallel { min_row: u64 }
+}
+
+/// The rank distance from a word to one of its targets. It is the same for every way to finish the
+/// word, because the parts after a changed pair add the same amount to both ranks
+@derive(Copy)
+priv enum Shift {
+    Same(u64)
+    Shorter(u64)
+}
+
+/// A prefix, reduced to what its completions need
+@derive(Copy)
+priv struct Prefix {
+    sum: u64
+    length: u64
+    last: Last
+    /// First rank of its words in this row
+    rank: u64
+    /// First rank of the words one part shorter with the same prefix
+    shorter_rank: u64
+}
+
+/// The parts each parallel job has already placed
+priv const DEPTH: u64 = 7
+
+/// One prefix to finish, with the moves made inside it
+priv struct Job {
+    prefix: Prefix
+    shifts: [Shift; 7]
+    used: u64
+}
+
+@derive(Copy)
+priv struct Rows {
+    plans: view Plans
+    shorter: view Row
+    current: view Row
+}
+
+@inline
+priv fn Prefix.step(p: Prefix, b: Branch) -> Prefix {
+    Prefix {
+        sum: p.sum - b.value
+        length: p.length - 1
+        last: .After(b.part)
+        rank: p.rank + b.start
+        shorter_rank: p.shorter_rank + b.shorter_start
+    }
+}
+
+/// Turns the branch's move into a distance from the first word behind the branch
+@inline
+priv fn Prefix.shift(p: Prefix, link: Link, b: Branch) -> Shift {
+    match link {
+        .Same(d) => .Same(d.wrapping_sub(b.start))
+        .Shorter(d) => .Shorter((p.shorter_rank + d).wrapping_sub(p.rank + b.start))
+    }
+}
+
+/// Labels every completion of `prefix` and returns how many there are. `shifts[..used]` are the moves
+/// inside the prefix
+priv fn finish(rows: Rows, prefix: Prefix, mut shifts: [Shift], used: u64) -> u64 {
+    match rows.plans.at(prefix.sum, prefix.length, prefix.last) {
+        .Unreachable => 0
+        .Block { tail, branches } => {
+            let wins: u64 = 0
+            for i in 0..used {
+                wins |= match shifts[i] {
+                    .Same(d) => rows.current.window(prefix.rank.wrapping_add(d))
+                    .Shorter(d) => rows.shorter.window(prefix.rank.wrapping_add(d))
+                }
+            }
+            for b in branches {
+                let hit = match b.link {
+                    .None => continue
+                    .Some(.Same(d)) => rows.current.window(prefix.rank.wrapping_add(d))
+                    .Some(.Shorter(d)) => rows.shorter.window(prefix.shorter_rank + d)
+                }
+                wins |= (hit & low_bits(b.count)) << b.start
+            }
+            let table = rows.plans.tail(tail)
+            let shorter = rows.shorter.window(prefix.shorter_rank) & low_bits(table.shorter_width)
+            rows.current.mark(prefix.rank, table.losses(~wins & low_bits(table.width), shorter))
+            table.width
+        }
+        .Split { branches } => {
+            let labeled: u64 = 0
+            for b in branches {
+                let depth = used
+                if b.link is .Some(link) {
+                    shifts[used] = prefix.shift(link, b)
+                    depth += 1
+                }
+                labeled += finish(rows, prefix.step(b), mut shifts, depth)
+            }
+            labeled
+        }
+    }
+}
+
+priv fn Job.run(j: Job, rows: Rows) -> u64 {
+    let shifts: [Shift; 54] = [.Same(0); 54]
+    for i in 0..j.used { shifts[i] = j.shifts[i] }
+    finish(rows, j.prefix, mut shifts, j.used)
+}
+
+/// Cuts a job into one job for every way to place `steps` more parts. A move inside the placed parts
+/// lowers the sum of their partial sums, which is the wave index, so a wave only needs earlier waves
+priv fn split(rows: Rows, job: Job, steps: u64, wave: u64, mut waves: Vec<Vec<Job>>) {
+    if steps == 0 {
+        waves[wave].push(job.clone())
+        return
+    }
+    let p = job.prefix
+    let branches: [Branch] = match rows.plans.at(p.sum, p.length, p.last) {
+        .Unreachable => return
+        .Block { branches, .. } => branches.view_of()
+        .Split { branches } => branches.view_of()
+    }
+    for b in branches {
+        let next = job.clone()
+        next.prefix = p.step(b)
+        if b.link is .Some(link) {
+            next.shifts[next.used] = p.shift(link, b)
+            next.used += 1
+        }
+        split(rows, next, steps - 1, wave + b.value * steps, mut waves)
+    }
+}
+
+/// Labels every word with `length` parts, given the labels of the words one part shorter
+pub fn label_row(plans: Plans, length: u64, shorter: Row, count: u64, schedule: Schedule) -> Row needs { std.tasks.Tasks } {
+    let current = Row.zeroed(count)
+    if count == 0 { return current }
+    let rows = Rows { plans, shorter, current }
+    let whole = Job {
+        prefix: Prefix { sum: plans.weight(), length, last: .Start, rank: 0, shorter_rank: 0 }
+        shifts: [.Same(0); 7]
+        used: 0
+    }
+    let labeled = match schedule {
+        .Parallel { min_row } if count >= min_row => {
+            let steps = std.num.min(DEPTH, length - 1)
+            let waves: Vec<Vec<Job>> = [[] for _ in 0..=plans.weight() * steps]
+            split(rows, whole, steps, 0, mut waves)
+            let total: u64 = 0
+            for wave in waves {
+                for n in std.tasks.par_map_dynamic(wave, 1, { job => job.run(rows) }) { total += n }
+            }
+            total
+        }
+        _ => whole.run(rows)
+    }
+    // an unreachable prefix labels nothing, so a wrong plan shows up here
+    assert labeled == count
+    current
+}

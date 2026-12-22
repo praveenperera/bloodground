@@ -1,0 +1,41 @@
+/// The command line: `replay N FILE`.
+namespace replay;
+
+const USAGE: str = "usage: replay N FILE\nN is a weight from 1 to 54 and FILE its certificate";
+
+/// A checked command line
+struct Request {
+    weight: Weight,
+    path: std.path.OsPath,
+}
+
+/// Reads a request from the words after the program name.
+priv fn request_of(args: Vec<std.bytes.Bytes>) -> Option<Request> {
+    if args.len() != 2 { return .None }
+    let digits = args[0].to_str() ?? ""
+    let n = std.num.parse_u64(digits) ?? 0
+    let .Some(weight) = Weight.check(n) else { return .None }
+    .Some(Request { weight, path: std.path.OsPath.from_bytes(args[1]) })
+}
+
+/// Exits 0 for a verified certificate, 1 for a rejected or unreadable one, 2 for bad usage.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(request) = request_of(std.os.args_bytes()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        let report = check_file(request.weight, request.path)?
+        std.sys.Stdio.write_out(report.line())?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: ${std.sys.IoError { kind, path }}")
+            1
+        },
+        r => {
+            std.sys.Stdio.eprintln("rejected: ${r.message()}")
+            1
+        },
+    }
+}

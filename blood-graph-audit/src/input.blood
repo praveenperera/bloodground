@@ -1,0 +1,220 @@
+/// The JSON boundary: decodes the document once and builds a checked `System` or refuses it.
+namespace blood_graph_audit
+
+/// Why a document is not a finite transition system with a reduction. Positions are zero-based.
+@derive(Eq, Show)
+pub enum Invalid {
+    Json { reason: str }
+    EmptyStateName { state: u64 }
+    DuplicateStateName { first: u64, second: u64 }
+    NoInitialState
+    UnknownInitialState { entry: u64, state: u64 }
+    UnknownEndpoint { edge: u64, state: u64 }
+    PartlyLabeled { edge: u64 }
+    EmptyAction { edge: u64 }
+    ViewKeyCount { states: u64, keys: u64 }
+    NoGenerators
+    GeneratorLength { generator: u64, states: u64, entries: u64 }
+    NotPermutation { generator: u64, entry: u64, state: u64 }
+}
+
+/// One sentence that says what to fix.
+pub fn Invalid.message(problem: Invalid) -> str {
+    match problem {
+        .Json { reason } => reason.clone(),
+        .EmptyStateName { state } => "states[$state].name is empty",
+        .DuplicateStateName { first, second } => "states[$second].name repeats states[$first].name",
+        .NoInitialState => "init is empty",
+        .UnknownInitialState { entry, state } => "init[$entry] names unknown state $state",
+        .UnknownEndpoint { edge, state } => "edges[$edge] names unknown state $state",
+        .PartlyLabeled { edge } => "edges[$edge] has no action but other edges do; label all edges or none",
+        .EmptyAction { edge } => "edges[$edge].action is empty",
+        .ViewKeyCount { states, keys } => "reduction.keys has $keys entries for $states states",
+        .NoGenerators => "reduction.generators is empty",
+        .GeneratorLength { generator, states, entries } =>
+            "reduction.generators[$generator] has $entries entries for $states states",
+        .NotPermutation { generator, entry, state } =>
+            "reduction.generators[$generator][$entry] is $state, which is unknown or repeated",
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct State {
+    name: str
+    holds: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Transition {
+    from: u64
+    to: u64
+    action: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", deny_unknown_fields)
+priv enum Reduction {
+    View { keys: Vec<str> }
+    Symmetry { generators: Vec<Vec<u64>> }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Document {
+    complete: bool
+    states: Vec<State>
+    init: Vec<u64>
+    edges: Vec<Transition>
+    reduction: Reduction
+}
+
+/// Decodes and checks one JSON document.
+pub fn System.parse(bytes: [u8]) -> System fails { Invalid } {
+    let raw: Document = try { std.json.decode_bytes<Document>(bytes)? } catch {
+        bad => fail .Json(bad.format_in(bytes)),
+    }
+    let n = raw.states.len()
+    let names = [state.name.clone() for state in raw.states]
+    for i in 0..n {
+        if names[i].is_empty() { fail .EmptyStateName(i) }
+    }
+    let first = first_equal(names)
+    for i in 0..n {
+        if first[i] != i { fail .DuplicateStateName { first: first[i], second: i } }
+    }
+
+    if raw.init.is_empty() { fail .NoInitialState }
+    let init: Vec<StateId> = []
+    for i in 0..raw.init.len() {
+        if raw.init[i] >= n { fail .UnknownInitialState { entry: i, state: raw.init[i] } }
+        init.push(StateId { index: raw.init[i] })
+    }
+    init.sort()
+    init.dedup()
+
+    let class = classes(raw.reduction, n)?
+    let actions = action_ids(raw.edges)?
+    let edges: Vec<Edge> = []
+    for i in 0..raw.edges.len() {
+        let from = raw.edges[i].from
+        let to = raw.edges[i].to
+        if from >= n { fail .UnknownEndpoint { edge: i, state: from } }
+        if to >= n { fail .UnknownEndpoint { edge: i, state: to } }
+        edges.push(Edge { from: StateId { index: from }, to: StateId { index: to }, action: actions.ids[i] })
+    }
+    let graph = Graph.new(n, move init, move edges)
+
+    System {
+        names: move names,
+        holds: [state.holds for state in raw.states],
+        class: move class,
+        actions: move actions.names,
+        graph: move graph,
+        coverage: if raw.complete { .Full } else { .Partial },
+    }
+}
+
+/// For each position, the lowest position holding the same text.
+priv fn first_equal(texts: Vec<str>) -> Vec<u64> {
+    let n = texts.len()
+    // sorting avoids an unseeded hash table over untrusted names
+    let order = [i for i in 0..n]
+    order.sort_by { a, b => texts[a].cmp(texts[b]).then(a.cmp(b)) }
+    let first: Vec<u64> = Vec.filled(n, 0)
+    let head: u64 = 0
+    for k in 0..n {
+        if k == 0 || texts[order[k]] != texts[head] { head = order[k] }
+        first[order[k]] = head
+    }
+    first
+}
+
+priv struct Actions {
+    names: Vec<str>
+    ids: Vec<Option<ActionId>>
+}
+
+/// Interns every action so that id order is name order, or records that no edge is labeled.
+priv fn action_ids(edges: Vec<Transition>) -> Actions fails { Invalid } {
+    let labeled = false
+    for edge in edges {
+        if edge.action is .Some(_) { labeled = true }
+    }
+    if !labeled {
+        return Actions { names: [], ids: [Option<ActionId>.None for _ in edges] }
+    }
+    let labels: Vec<str> = []
+    for i in 0..edges.len() {
+        match edges[i].action {
+            .None => fail .PartlyLabeled(i),
+            .Some(name) => {
+                if name.is_empty() { fail .EmptyAction(i) }
+                labels.push(name.clone())
+            }
+        }
+    }
+    let names = labels.clone()
+    names.sort()
+    names.dedup()
+    let ids: Vec<Option<ActionId>> = []
+    for label in labels {
+        let low: u64 = 0
+        let high = names.len()
+        while high - low > 1 {
+            let middle = low + (high - low) / 2
+            if names[middle] <= label { low = middle } else { high = middle }
+        }
+        ids.push(.Some(ActionId { index: low }))
+    }
+    Actions { names: move names, ids: move ids }
+}
+
+/// The class of every state, named by its lowest member.
+priv fn classes(reduction: Reduction, n: u64) -> Vec<ClassId> fails { Invalid } {
+    match reduction {
+        .View { keys } => {
+            if keys.len() != n { fail .ViewKeyCount { states: n, keys: keys.len() } }
+            [ClassId { index: i } for i in first_equal(keys)]
+        }
+        .Symmetry { generators } => {
+            if generators.is_empty() { fail .NoGenerators }
+            for g in 0..generators.len() {
+                check_permutation(g, generators[g], n)?
+            }
+            orbits(generators, n)
+        }
+    }
+}
+
+priv fn check_permutation(g: u64, images: Vec<u64>, n: u64) fails { Invalid } {
+    if images.len() != n { fail .GeneratorLength { generator: g, states: n, entries: images.len() } }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let image = images[i]
+        if image >= n || seen[image] { fail .NotPermutation { generator: g, entry: i, state: image } }
+        seen[image] = true
+    }
+}
+
+priv fn orbits(generators: Vec<Vec<u64>>, n: u64) -> Vec<ClassId> {
+    let class: Vec<Option<ClassId>> = [.None for _ in 0..n]
+    for start in 0..n {
+        if class[start] is .Some(_) { continue }
+        let orbit = ClassId { index: start }
+        class[start] = .Some(orbit)
+        let todo: Vec<u64> = [start]
+        // finite permutations contain their inverses among their powers, so forward images suffice
+        while (try todo.pop()).ok() is .Some(state) {
+            for images in generators {
+                let image = images[state]
+                if class[image] is .None {
+                    class[image] = .Some(orbit)
+                    todo.push(image)
+                }
+            }
+        }
+    }
+    [class[i] ?? ClassId { index: i } for i in 0..n]
+}

@@ -1,0 +1,225 @@
+/// Compares the reachable members of each reduction class.
+namespace blood_graph_audit
+
+/// Whether the document claims to list every initial state and transition.
+@derive(Copy, Eq, Show)
+pub enum Coverage {
+    Full
+    Partial
+}
+
+/// A checked finite transition system and the reduction proposed for it.
+pub struct System {
+    pub names: Vec<str>
+    /// Whether the invariant holds, for each state.
+    pub holds: Vec<bool>
+    pub class: Vec<ClassId>
+    pub actions: Vec<str>
+    pub graph: Graph
+    pub coverage: Coverage
+}
+
+/// An observation on which two members of a class differ.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Invariant
+    Deadlock
+    Successors
+    EnabledActions
+    ActionTargets
+}
+
+@derive(Copy, Eq, Ord, Show)
+pub struct ActionTarget {
+    pub action: ActionId
+    pub class: ClassId
+}
+
+/// Everything a reduction must preserve about one reachable state.
+pub struct Observation {
+    pub holds: bool
+    pub successors: Vec<ClassId>
+    pub enabled: Vec<ActionId>
+    pub targets: Vec<ActionTarget>
+}
+
+pub fn Observation.deadlock(seen: Observation) -> bool { seen.successors.is_empty() }
+
+/// A reachable state as evidence, with its shortest path from an initial state.
+pub struct Witness {
+    pub path: Vec<StateId>
+    pub seen: Observation
+}
+
+/// Two reachable members of one class that the reduction wrongly treats as equal.
+pub struct Finding {
+    pub class: ClassId
+    pub reasons: Vec<Reason>
+    pub left: Witness
+    pub right: Witness
+}
+
+/// What a search says about the invariant.
+pub enum Verdict {
+    Holds
+    Violated { path: Vec<StateId> }
+}
+
+/// Why the reachable graph is not known in full.
+@derive(Copy, Eq, Show)
+pub enum Gap {
+    PartialInput
+    CapHit
+    PartialInputAndCapHit
+}
+
+pub enum Outcome {
+    /// Part of the graph is missing. `confirmed` and `full` still hold for any completion, so a
+    /// `Holds` here covers only the states reached.
+    Incomplete { gap: Gap, confirmed: Vec<Finding>, reached: Verdict }
+    /// The whole reachable graph was compared. No findings means the reduction is sound for it.
+    Complete { findings: Vec<Finding>, full: Verdict, reduced: Verdict }
+}
+
+/// The answer as a user sees it.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    SoundWithinBound
+    Unsafe
+    Incomplete
+}
+
+pub struct Report {
+    pub reached: u64
+    pub classes: u64
+    pub outcome: Outcome
+}
+
+pub fn Report.status(report: Report) -> Status {
+    match report.outcome {
+        .Incomplete { .. } => .Incomplete,
+        .Complete { findings, .. } => if findings.is_empty() { .SoundWithinBound } else { .Unsafe },
+    }
+}
+
+/// Audits the states a breadth-first search reaches, stopping after `cap` states.
+pub fn System.audit(system: System, cap: Option<u64>) -> Report {
+    let search = system.graph.search(cap)
+    let groups = system.reached_classes(search)
+    let gap: Option<Gap> = match system.coverage {
+        .Full => if search.extent == .Capped { .Some(.CapHit) } else { .None },
+        .Partial => if search.extent == .Capped { .Some(.PartialInputAndCapHit) } else { .Some(.PartialInput) },
+    }
+    let findings: Vec<Finding> = []
+    for group in groups {
+        // each observation is an equality, so comparing every member with one pivot is enough
+        let left = system.observe(group[0])
+        for i in 1..group.len() {
+            let right = system.observe(group[i])
+            let reasons = differences(left, right, system.coverage)
+            if !reasons.is_empty() {
+                findings.push(Finding {
+                    class: system.class[group[0].index],
+                    reasons: move reasons,
+                    left: Witness { path: path_to(search.origin, group[0]), seen: left.clone() },
+                    right: Witness { path: path_to(search.origin, group[i]), seen: move right },
+                })
+            }
+        }
+    }
+    let full = system.first_violation(search.visited, search.origin)
+    Report {
+        reached: search.visited.len(),
+        classes: groups.len(),
+        outcome: match gap {
+            .Some(g) => .Incomplete { gap: g, confirmed: move findings, reached: move full },
+            .None => .Complete { findings: move findings, full: move full, reduced: system.reduced_verdict() },
+        },
+    }
+}
+
+/// The reached states of each class, ordered by class and then by state.
+priv fn System.reached_classes(system: System, search: Search) -> Vec<Vec<StateId>> {
+    let members = search.visited.clone()
+    members.sort_by { a, b => system.class[a.index].cmp(system.class[b.index]).then(a.cmp(b)) }
+    let groups: Vec<Vec<StateId>> = []
+    for i in 0..members.len() {
+        if i == 0 || system.class[members[i].index] != system.class[members[i - 1].index] {
+            groups.push([])
+        }
+        groups[groups.len() - 1].push(members[i])
+    }
+    groups
+}
+
+priv fn System.observe(system: System, state: StateId) -> Observation {
+    let successors: Vec<ClassId> = []
+    let enabled: Vec<ActionId> = []
+    let targets: Vec<ActionTarget> = []
+    for edge in system.graph.outgoing(state) {
+        let class = system.class[edge.to.index]
+        successors.push(class)
+        if edge.action is .Some(action) {
+            enabled.push(action)
+            targets.push(ActionTarget { action, class })
+        }
+    }
+    successors.sort()
+    successors.dedup()
+    enabled.sort()
+    enabled.dedup()
+    targets.sort()
+    targets.dedup()
+    Observation { holds: system.holds[state.index], successors, enabled, targets }
+}
+
+priv fn differences(left: Observation, right: Observation, coverage: Coverage) -> Vec<Reason> {
+    let reasons: Vec<Reason> = []
+    if left.holds != right.holds { reasons.push(.Invariant) }
+    // an unlisted edge could still remove any difference in outgoing behavior
+    if coverage == .Partial { return reasons }
+    let same_successors = left.successors == right.successors
+    let same_actions = left.enabled == right.enabled
+    if left.deadlock() != right.deadlock() { reasons.push(.Deadlock) }
+    if !same_successors { reasons.push(.Successors) }
+    if !same_actions { reasons.push(.EnabledActions) }
+    if same_successors && same_actions && left.targets != right.targets { reasons.push(.ActionTargets) }
+    reasons
+}
+
+/// The verdict of a search that visited `visited` in breadth-first order.
+priv fn System.first_violation(system: System, visited: Vec<StateId>, origin: Vec<Origin>) -> Verdict {
+    for state in visited {
+        if !system.holds[state.index] { return .Violated(path_to(origin, state)) }
+    }
+    .Holds
+}
+
+/// The verdict of a checker that keeps only the first state it finds in each class, in the same
+/// order as `Graph.search`. A dropped state is neither checked nor expanded.
+priv fn System.reduced_verdict(system: System) -> Verdict {
+    let n = system.graph.state_count()
+    let kept: Vec<bool> = Vec.filled(n, false)
+    let origin: Vec<Origin> = Vec.filled(n, Origin.Unseen)
+    let visited: Vec<StateId> = []
+    for state in system.graph.init {
+        let class = system.class[state.index]
+        if kept[class.index] { continue }
+        kept[class.index] = true
+        origin[state.index] = .Initial
+        visited.push(state)
+    }
+    let next: u64 = 0
+    while next < visited.len() {
+        let state = visited[next]
+        for edge in system.graph.outgoing(state) {
+            let class = system.class[edge.to.index]
+            if kept[class.index] { continue }
+            kept[class.index] = true
+            origin[edge.to.index] = .From(state)
+            visited.push(edge.to)
+        }
+        next += 1
+    }
+    system.first_violation(visited, origin)
+}

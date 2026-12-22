@@ -1,0 +1,107 @@
+/// Exit statuses, streams and report bytes.
+namespace blood_graph_audit
+
+test "a sound report is exact and exits 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/g.json", "{\"complete\": true, \"states\": [{\"name\": \"\\\"é\\n\", \"holds\": false}], \"init\": [0], \"edges\": [], \"reduction\": {\"kind\": \"View\", \"keys\": [\"\"]}}")?
+        assert run(["/g.json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == """
+            {
+              "reached": 1,
+              "classes": 1,
+              "status": "SoundWithinBound",
+              "full_search": {
+                "invariant": "Violated",
+                "path": [
+                  "\\"é\\n"
+                ]
+              },
+              "reduced_search": {
+                "invariant": "Violated",
+                "path": [
+                  "\\"é\\n"
+                ]
+              },
+              "hidden_violation": false,
+              "findings": []
+            }
+
+            """
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+priv fn view_text() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/view.json")?
+}
+
+test "standard input, unsafe and incomplete reports" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(view_text()?)
+        assert run(["-"]) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"status\": \"Unsafe\"") && out.contains("\"hidden_violation\": true")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["fixtures/view.json", "--cap", "2"]) == 3
+        let capped = std.sys.Stdio.Capture.stdout_text()?
+        assert capped.contains("\"status\": \"Incomplete\"")
+        assert capped.contains("\"input_complete\": true") && capped.contains("\"cap_hit\": true")
+        assert !capped.contains("hidden_violation")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(view_text()?.replace("\"complete\": true", "\"complete\": false"))
+        assert run(["-"]) == 3
+        let partial = std.sys.Stdio.Capture.stdout_text()?
+        assert partial.contains("\"input_complete\": false") && partial.contains("\"cap_hit\": false")
+        assert partial.contains("\"confirmed_findings\": [\n    {")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "failures exit 2 with a reason and no report" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/bad.json", "{\"complete\": true")?
+        let cases: Vec<(Vec<str>, str)> = [
+            (["/bad.json"], "blood-graph-audit: /bad.json: "),
+            (["/missing.json"], "/missing.json"),
+            ([], "INPUT"),
+            (["/bad.json", "--cap", "-1"], "--cap"),
+            (["/bad.json", "--cap", "x"], "--cap"),
+            (["/bad.json", "extra"], "extra"),
+        ]
+        for c in cases {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run(c.0) == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.contains(c.1)
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
+
+test "an unwritten report never exits with a verdict" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Full } {
+        assert run(["fixtures/ViewPressure.json"]) == 2
+        assert run(["fixtures/view.json"]) == 2
+    }
+    provide { std.sys.SystemFs, std.sys.Stdio.BrokenPipe } {
+        assert run(["fixtures/ViewPressure.json"]) == 2
+    }
+}
+
+test "witness sets are sorted by name, not by position" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/g.json", """
+            {"complete": true, "init": [0, 1],
+             "states": [{"name": "z", "holds": true}, {"name": "y", "holds": true}, {"name": "b", "holds": true}, {"name": "a", "holds": true}],
+             "edges": [{"from": 0, "to": 2, "action": "N"}, {"from": 0, "to": 3, "action": "N"}, {"from": 0, "to": 3, "action": "M"}],
+             "reduction": {"kind": "View", "keys": ["same", "same", "2", "3"]}}
+            """)?
+        assert run(["/g.json"]) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?.replace(" ", "").replace("\n", "")
+        assert out.contains("\"class\":\"z\",\"reasons\":[\"Deadlock\",\"Successors\",\"EnabledActions\"]")
+        assert out.contains("\"left\":{\"path\":[\"z\"],\"holds\":true,\"deadlock\":false,\"successor_classes\":[\"a\",\"b\"]")
+        assert out.contains("\"enabled_actions\":[\"M\",\"N\"],\"action_targets\":[[\"M\",\"a\"],[\"N\",\"a\"],[\"N\",\"b\"]]")
+        assert out.contains("\"right\":{\"path\":[\"y\"],\"holds\":true,\"deadlock\":true,\"successor_classes\":[]")
+    }
+}

@@ -1,0 +1,146 @@
+/// The move plan: for every prefix state, where each next part leads and which rank its move hits
+namespace zeckendorf
+
+/// What the word so far passes on to the parts that follow it
+@derive(Copy, Eq)
+pub enum Last {
+    /// Nothing is placed yet
+    Start
+    /// The most recent part, which can still pair with the next one
+    After(Part)
+}
+
+/// Where the block of a move's targets starts. Distances wrap, since a target can sit on either side
+@derive(Copy)
+pub enum Link {
+    /// In the same row, counted from the start of the current block
+    Same(u64)
+    /// In the row one part shorter, counted from the matching block there
+    Shorter(u64)
+}
+
+/// One possible next part
+@derive(Copy)
+pub struct Branch {
+    part: Part
+    value: u64
+    /// Where its words start in the block of this row, and in the matching block one part shorter
+    start: u64
+    shorter_start: u64
+    count: u64
+    /// The move it makes with the part before it
+    link: Option<Link>
+}
+
+/// How to label the words that finish one prefix state
+pub enum Plan {
+    /// No word reaches this state
+    Unreachable
+    /// A block small enough for the tail table at this index
+    Block { tail: u64, branches: Vec<Branch> }
+    /// A block to split by its next part
+    Split { branches: Vec<Branch> }
+}
+
+/// Plans for every state of one weight
+pub struct Plans {
+    priv weight: Weight
+    priv plans: Vec<Plan>
+    priv tails: Vec<Tail>
+}
+
+priv const LAST_COUNT: u64 = 9
+
+priv fn Last.index(l: Last) -> u64 {
+    match l {
+        .Start => 0
+        .After(part) => part.index() + 1
+    }
+}
+
+priv fn Last.value(l: Last) -> u64 {
+    match l {
+        .Start => 0
+        .After(part) => part.value()
+    }
+}
+
+priv fn plan_index(sum: u64, length: u64, last: Last) -> u64 {
+    (sum * SPAN + length) * LAST_COUNT + last.index()
+}
+
+/// The start of the words `first`, `second`, ... among all words of this sum and length
+priv fn pair_start(counts: Counts, sum: u64, length: u64, first: Part, second: Part) -> u64 {
+    counts.smaller(sum, length, first) + counts.smaller(sum - first.value(), length - 1, second)
+}
+
+priv fn link(counts: Counts, sum: u64, length: u64, last: Last, next: Part) -> Option<Link> {
+    let .After(before) = last else { return .None }
+    let whole = sum + before.value()
+    match exchange(before, next) {
+        .None => .None
+        .Some(.Merge(part)) => {
+            let target = counts.smaller(whole, length, part)
+            .Some(.Shorter(target - counts.smaller(whole, length, before)))
+        }
+        .Some(.Replace(left, right)) => {
+            let target = pair_start(counts, whole, length + 1, left, right)
+            .Some(.Same(target.wrapping_sub(counts.smaller(whole, length + 1, before))))
+        }
+    }
+}
+
+priv fn branches(counts: Counts, sum: u64, length: u64, last: Last) -> Vec<Branch> {
+    let out: Vec<Branch> = []
+    for part in Part.within(sum) {
+        let count = counts.words(sum - part.value(), length - 1)
+        if count == 0 { continue }
+        out.push(Branch {
+            part
+            value: part.value()
+            start: counts.smaller(sum, length, part)
+            shorter_start: counts.smaller(sum, length - 1, part)
+            count
+            link: link(counts, sum, length, last, part)
+        })
+    }
+    out
+}
+
+pub fn Plans.new(counts: Counts, weight: Weight) -> Plans {
+    let lasts: Vec<Last> = [.Start]
+    for part in Part.within(weight) { lasts.push(.After(part)) }
+    let out = Plans { weight, plans: [], tails: [] }
+    for _ in 0..plan_index(weight + 1, 0, .Start) { out.plans.push(.Unreachable) }
+    for sum in 1..=weight {
+        for length in 1..=sum {
+            if counts.words(sum, length) == 0 { continue }
+            let small = Tail.fits(counts, sum, length)
+            let tail = out.tails.len()
+            if small { out.tails.push(Tail.new(counts, sum, length)) }
+            for last in lasts {
+                if last.value() + sum > weight { continue }
+                let next = branches(counts, sum, length, last)
+                out.plans[plan_index(sum, length, last)] = if small {
+                    .Block { tail, branches: next }
+                } else {
+                    .Split { branches: next }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The weight these plans solve
+pub fn Plans.weight(p: Plans) -> Weight { p.weight }
+
+/// The plan for the words that finish a prefix with `sum` and `length` still to place
+@inline
+pub fn Plans.at(p: Plans, sum: u64, length: u64, last: Last) -> view Plan {
+    p.plans[plan_index(sum, length, last)]
+}
+
+/// One tail table
+@inline
+pub fn Plans.tail(p: Plans, index: u64) -> view Tail { p.tails[index] }

@@ -1,0 +1,116 @@
+/// Every refusal at the JSON boundary.
+namespace blood_graph_audit
+
+priv const VIEW: str = "{\"kind\": \"View\", \"keys\": [\"k\", \"k\"]}"
+priv const STATES: str = "[{\"name\": \"a\", \"holds\": true}, {\"name\": \"b\", \"holds\": true}]"
+
+priv fn document(states: str, init: str, edges: str, reduction: str) -> str {
+    "{\"complete\": true, \"states\": $states, \"init\": $init, \"edges\": $edges, \"reduction\": $reduction}"
+}
+
+priv fn refusal(text: [u8]) -> Option<Invalid> {
+    (try System.parse(text)).err()
+}
+
+test "the base document parses and orders its parts" {
+    let edges = "[{\"from\": 1, \"to\": 0, \"action\": \"z\"}, {\"from\": 0, \"to\": 1, \"action\": \"b\"}, {\"from\": 0, \"to\": 1, \"action\": \"a\"}, {\"from\": 0, \"to\": 1, \"action\": \"a\"}]"
+    let system = System.parse(document(STATES, "[1, 0, 1]", edges, VIEW))?
+    assert system.names == ["a", "b"] && system.coverage == .Full
+    assert system.actions == ["a", "b", "z"]
+    assert [s.index for s in system.graph.init] == [0, 1]
+    assert [c.index for c in system.class] == [0, 0]
+    // repeated edges are kept and each action resolves to its own name
+    let shown = ["${e.from.index}${e.to.index}${system.actions[(e.action ?? ActionId { index: 9 }).index]}" for e in system.graph.edges]
+    assert shown == ["01a", "01a", "01b", "10z"]
+}
+
+test "malformed json and wrong shapes are refused" {
+    let good = document(STATES, "[0]", "[]", VIEW)
+    assert refusal(good) is .None
+    let cases: Vec<(str, str)> = [
+        ("", "expected a JSON value"),
+        ("[]", "expected Document"),
+        ("null", "expected Document"),
+        ("${good}x", "end of the input"),
+        (good.replace("\"complete\": true, ", ""), "`complete`"),
+        (good.replace("true, \"states\"", "1, \"states\""), "`complete`"),
+        (good.replace("\"complete\": true", "\"complete\": true, \"complete\": true"), "`complete`"),
+        (good.replace("\"complete\": true", "\"complete\": true, \"extra\": 1"), "`extra`"),
+        (good.replace("\"name\": \"a\", ", ""), "`name`"),
+        (good.replace("\"name\": \"a\"", "\"name\": \"a\", \"x\": 0"), "`x`"),
+        (good.replace("[0]", "[-1]"), "`init`: expected u64"),
+        (good.replace("[0]", "[0.0]"), "`init`: expected u64"),
+        (good.replace("[0]", "[18446744073709551616]"), "`init`: expected u64"),
+        (good.replace("\"edges\": []", "\"edges\": [{\"from\": 0}]"), "`to`"),
+        (good.replace("\"View\"", "\"Other\""), "`kind`: expected Reduction"),
+        (good.replace("\"kind\": \"View\", ", ""), "`kind`: expected str, found Token.Missing"),
+        (good.replace("\"keys\"", "\"generators\""), "`generators`"),
+        (good.replace("\"kind\": \"View\"", "\"kind\": \"View\", \"kind\": \"View\""), "`kind`"),
+        (good.replace("[\"k\", \"k\"]", "[], \"keys\": []"), "`keys`: expected a unique field"),
+        (good.replace("[\"k\", \"k\"]", "[null, \"k\"]"), "`keys`: expected str"),
+    ]
+    for c in cases {
+        let reason = if refusal(c.0) is .Some(.Json(text)) { text.clone() } else { "" }
+        assert reason.contains(c.1)
+    }
+    // every proper prefix is cut off somewhere
+    let whole = std.bytes.of_str(good)
+    let cut: u64 = 0
+    for i in 0..good.len() {
+        if refusal(whole[0..i]) is .Some(.Json(_)) { cut += 1 }
+    }
+    assert cut == good.len()
+    let bytes = std.bytes.of_str(good)
+    bytes[good.find("\"a\"")? + 1] = 0xff
+    assert refusal(bytes) is .Some(.Json(_))
+}
+
+test "json refusals name the line and column" {
+    let refused = refusal("{\n  \"complete\": 7}")
+    assert (if refused is .Some(problem) { problem.message() } else { "" }).contains("at 2:15")
+}
+
+test "states and initial states must be distinct and known" {
+    assert refusal(document("[]", "[0]", "[]", VIEW)) == .Some(.UnknownInitialState { entry: 0, state: 0 })
+    assert refusal(document(STATES.replace("\"b\"", "\"\""), "[0]", "[]", VIEW)) == .Some(.EmptyStateName(1))
+    assert refusal(document(STATES.replace("\"b\"", "\"\\u0061\""), "[0]", "[]", VIEW)) ==
+        .Some(.DuplicateStateName { first: 0, second: 1 })
+    assert refusal(document(STATES, "[]", "[]", VIEW)) == .Some(.NoInitialState)
+    assert refusal(document(STATES, "[0, 2]", "[]", VIEW)) == .Some(.UnknownInitialState { entry: 1, state: 2 })
+}
+
+test "edges must join known states and be labeled together" {
+    let step = "{\"from\": 0, \"to\": 1}"
+    let labeled = "{\"from\": 0, \"to\": 1, \"action\": \"A\"}"
+    let cases: Vec<(str, Invalid)> = [
+        ("[$step, {\"from\": 2, \"to\": 1}]", .UnknownEndpoint { edge: 1, state: 2 }),
+        ("[$step, {\"from\": 1, \"to\": 18446744073709551615}]", .UnknownEndpoint { edge: 1, state: std.u64.MAX }),
+        ("[$labeled, $step]", .PartlyLabeled(1)),
+        ("[$step, $labeled]", .PartlyLabeled(0)),
+        ("[$labeled, {\"from\": 0, \"to\": 1, \"action\": \"\"}]", .EmptyAction(1)),
+    ]
+    for c in cases {
+        assert refusal(document(STATES, "[0]", c.0, VIEW)) == .Some(c.1.clone())
+    }
+}
+
+test "a reduction must cover every state" {
+    let symmetry = "{\"kind\": \"Symmetry\", \"generators\": "
+    let cases: Vec<(str, Invalid)> = [
+        ("{\"kind\": \"View\", \"keys\": [\"k\"]}", .ViewKeyCount { states: 2, keys: 1 }),
+        ("{\"kind\": \"View\", \"keys\": [\"k\", \"k\", \"k\"]}", .ViewKeyCount { states: 2, keys: 3 }),
+        ("$symmetry[]}", .NoGenerators),
+        ("$symmetry[[0, 1], [1]]}", .GeneratorLength { generator: 1, states: 2, entries: 1 }),
+        ("$symmetry[[0, 0]]}", .NotPermutation { generator: 0, entry: 1, state: 0 }),
+        ("$symmetry[[2, 0]]}", .NotPermutation { generator: 0, entry: 0, state: 2 }),
+    ]
+    for c in cases {
+        assert refusal(document(STATES, "[0]", "[]", c.0)) == .Some(c.1.clone())
+    }
+}
+
+test "orbits join states linked by any chain of generators" {
+    // 0 -> 1 -> 2 -> 0 joins 4, which another generator swaps with 2; 3 stays alone
+    let generators: Vec<Vec<u64>> = [[1, 2, 0, 3, 4], [0, 1, 4, 3, 2]]
+    assert [c.index for c in orbits(generators, 5)] == [0, 0, 0, 3, 0]
+}

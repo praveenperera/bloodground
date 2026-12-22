@@ -1,0 +1,101 @@
+/// The layout rules every tracked file must meet
+namespace research_index
+
+/// The largest file the repository accepts
+pub const MAX_KB: u64 = 512
+
+/// Files allowed at the root, in the order diagnostics list them
+priv const ROOT_FILES: [str; 5] = [".gitignore", "AGENTS.md", "CLAUDE.md", "INDEX.md", "README.md"]
+/// Agent instructions may sit at any level, so a rule can cover a whole area
+priv const AGENT_FILES: [str; 2] = ["CLAUDE.md", "AGENTS.md"]
+priv const EXTENSIONS: [str; 6] = [".md", ".csv", ".tsv", ".txt", ".json", ".html"]
+
+/// One broken rule
+@derive(Eq)
+pub enum Problem {
+    NotRootFile { path: str },
+    BadExtension { path: str, extension: str },
+    TooLarge { path: str, kb: u64 },
+    OutsideTopic { path: str },
+    BadHeader { path: str },
+    StaleIndex,
+}
+
+/// The line the indexer prints for `p`
+pub fn Problem.message(p: Problem) -> str {
+    match p {
+        .NotRootFile { path } => "$path: only ${std.text.join([f.clone() for f in ROOT_FILES], ", ")} may sit at the root",
+        .BadExtension { path, extension } => {
+            let what = if extension.is_empty() { "no extension" } else { extension.clone() }
+            "$path: $what not allowed; research holds notes, small tables and self-contained HTML pages only; store code and raw output elsewhere"
+        },
+        .TooLarge { path, kb } => "$path: $kb KB is over the $MAX_KB KB limit; summarize it instead",
+        .OutsideTopic { path } => "$path: not inside a topic; add a README.md with a Status header to its topic dir",
+        .BadHeader { path } => {
+            let words = std.text.join([s.word() for s in STATUSES], "|")
+            "$path: README.md needs '# Title' then 'Status: <$words> · Updated: YYYY-MM-DD'"
+        },
+        .StaleIndex => "INDEX.md is stale; run blood-research-index --write",
+    }
+}
+
+/// Whether `path` is repository tooling, which the content rules skip
+pub fn is_exempt(path: str) -> bool { path.starts_with(".github/") || path.starts_with(".githooks/") }
+
+/// The last component of `path`
+pub fn base_name(path: str) -> str {
+    let slash = path.rfind("/") catch { NotFound { .. } => return path.clone() }
+    path[slash + 1..].clone()
+}
+
+/// The directory of a `README.md` below the root, or `None` for any other file
+pub fn readme_dir(path: str) -> Option<str> {
+    let suffix = "/README.md"
+    if !path.ends_with(suffix) || is_exempt(path) { return .None }
+    .Some(path[..path.len() - suffix.len()].clone())
+}
+
+/// Every broken rule, in the order the indexer reports them
+///
+/// `size` answers a file's size in bytes, or zero when it is missing from the working tree
+pub fn check_layout(files: [str], topics: Topics, size: str -> u64) -> Vec<Problem> {
+    let found: Vec<Problem> = []
+    for f in files {
+        if is_exempt(f) || holds(ROOT_FILES, f) { continue }
+        let depth = slashes(f)
+        if depth == 0 {
+            found.push(.NotRootFile { path: f.clone() })
+            continue
+        }
+        let ext = extension(f)
+        if !holds(EXTENSIONS, ext) { found.push(.BadExtension { path: f.clone(), extension: ext }) }
+        let bytes = size(f)
+        if bytes > MAX_KB * 1024 { found.push(.TooLarge { path: f.clone(), kb: bytes / 1024 }) }
+        let name = base_name(f)
+        if holds(AGENT_FILES, name) || (depth == 1 && name == "README.md") { continue }
+        if !topics.contain(f) { found.push(.OutsideTopic { path: f.clone() }) }
+    }
+    for f in files {
+        // an area README needs no header
+        if slashes(f) < 2 { continue }
+        if readme_dir(f) is .Some(dir) {
+            if !topics.cover(dir) { found.push(.BadHeader { path: f.clone() }) }
+        }
+    }
+    found
+}
+
+priv fn holds(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+priv fn slashes(path: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { n += 1 }
+    }
+    n
+}

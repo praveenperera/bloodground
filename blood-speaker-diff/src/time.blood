@@ -1,0 +1,96 @@
+namespace speaker_diff
+
+/// Nanoseconds in one second.
+pub const NS_PER_SECOND: u64 = 1_000_000_000
+
+/// Latest accepted time, in seconds: about 104 days.
+///
+/// Every time stays below 2^53 ns, so JSON readers that use doubles still see exact values.
+pub const MAX_SECONDS: u64 = 9_000_000
+
+/// A time or turn length in whole nanoseconds.
+pub type Nanos = u64 where self <= 9_000_000_000_000_000
+
+/// Why a decimal seconds value was refused.
+@derive(Copy, Eq, Show)
+pub enum TimeError {
+    NotDecimal
+    TooPrecise
+    TooLarge
+}
+
+/// Reads plain decimal seconds such as `12.030` with no rounding.
+pub fn parse_seconds(text: str) -> Nanos fails { TimeError } {
+    let whole: u64 = 0
+    let fraction: u64 = 0
+    let scale: u64 = NS_PER_SECOND
+    let digits: u64 = 0
+    let seen_point = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' && !seen_point {
+            seen_point = true
+            continue
+        }
+        if !std.text.is_ascii_digit(c) { fail .NotDecimal }
+        let digit = (c - '0').to_u64()
+        digits += 1
+        if !seen_point {
+            whole = whole * 10 + digit
+            if whole > MAX_SECONDS { fail .TooLarge }
+        } else if scale > 1 {
+            scale /= 10
+            fraction += digit * scale
+        } else if digit != 0 {
+            fail .TooPrecise
+        }
+    }
+    if digits == 0 { fail .NotDecimal }
+    match Nanos.check(whole * NS_PER_SECOND + fraction) {
+        .Some(time) => time,
+        .None => fail .TooLarge,
+    }
+}
+
+/// Writes nanoseconds as exact seconds with 3 to 9 decimals.
+pub fn seconds_text(ns: u64) -> str {
+    let fraction = ""
+    fraction.push_u64_pad_start(ns % NS_PER_SECOND, 9, std.text.Char('0'))
+    let keep: u64 = 9
+    while keep > 3 && fraction.byte(keep - 1) == '0' { keep -= 1 }
+    "${ns / NS_PER_SECOND}.${fraction[..keep]}"
+}
+
+/// Writes `part / whole` as a percentage rounded half up to 4 decimals.
+///
+/// Works digit by digit, because a tiny reference can push the percentage past `u64`.
+pub fn percent_text(part: u64, whole: u64) -> str requires whole > 0 && whole <= 1_000_000_000_000_000_000 {
+    let quotient = part / whole
+    let rest = part % whole
+    // the first two digits of six belong to the whole percentage
+    let digits: u64 = 0
+    for _ in 0..6 {
+        rest *= 10
+        digits = digits * 10 + rest / whole
+        rest %= whole
+    }
+    if rest * 2 >= whole { digits += 1 }
+    if digits == 1_000_000 {
+        digits = 0
+        quotient += 1
+    }
+    let text = ""
+    if quotient > 0 {
+        text.push_u64(quotient)
+        text.push_u64_pad_start(digits / 10_000, 2, std.text.Char('0'))
+    } else {
+        text.push_u64(digits / 10_000)
+    }
+    text.push(".")
+    text.push_u64_pad_start(digits % 10_000, 4, std.text.Char('0'))
+    text.push("%")
+    text
+}
+
+/// Orders two times. A refined type has no `cmp` of its own.
+pub fn time_order(a: u64, b: u64) -> Ordering { a.cmp(b) }

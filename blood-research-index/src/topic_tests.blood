@@ -1,0 +1,57 @@
+namespace research_index
+
+priv const HEAD: str = "# T\nStatus: active · Updated: 2026-01-02"
+
+priv fn topic(path: str) -> Topic {
+    Topic { path: path.clone(), header: Header { status: .Active, updated: "2026-01-02", summary: "" } }
+}
+
+priv fn summary_of(body: str) -> str {
+    let .Some(h) = parse_readme("$HEAD\n\n$body") else { return "<no header>" }
+    h.summary.clone()
+}
+
+test "a full header parses" {
+    let .Some(h) = parse_readme("\n \n# Title\n\nStatus: superseded · Updated: 2026-01-02 \t\n\none\n  two  \n\nthree") else { fail NotFound {} }
+    assert h.status == Status.Superseded
+    assert h.updated == "2026-01-02"
+    assert h.summary == "one two"
+}
+
+test "malformed headers are refused" {
+    let bad: Vec<str> = [
+        "",
+        "# T",
+        "#T\nStatus: active · Updated: 2026-01-02",
+        " # T\nStatus: active · Updated: 2026-01-02",
+        "\u{feff}# T\nStatus: active · Updated: 2026-01-02",
+        "# T\ntext\nStatus: active · Updated: 2026-01-02",
+        "# T\n Status: active · Updated: 2026-01-02",
+        "# T\nStatus: Active · Updated: 2026-01-02",
+        "# T\nStatus: done · Updated: 2026-01-02",
+        "# T\nStatus: active - Updated: 2026-01-02",
+        "# T\nStatus: active · Updated: 2026-1-02",
+        "# T\nStatus: active · Updated: 2026-01-02x",
+        "# T\nStatus: active · Updated: 2026-01",
+    ]
+    for text in bad { assert parse_readme(text) is .None }
+}
+
+test "summaries stop at a heading and are cut at a word" {
+    assert summary_of("one\n#two\nthree") == "one"
+    assert summary_of("# two\nthree") == ""
+    assert summary_of("  # indented") == "# indented"
+    let x219 = "x".repeat(219)
+    assert summary_of("$x219 ") == x219
+    assert summary_of("${x219}é") == "${x219}é"
+    assert summary_of("${x219}éé") == "${x219}é…"
+    assert summary_of("$x219 yy") == "$x219…"
+}
+
+test "only the outermost topics count" {
+    let topics = Topics.from_candidates([topic("a/foo/in"), topic("a/foo"), topic("a/foobar"), topic("a/foo")])
+    let paths = [t.path.clone() for t in topics.view_of()]
+    assert paths == ["a/foo", "a/foobar"]
+    assert topics.contain("a/foo/x.md") && topics.cover("a/foo") && topics.cover("a/foo/in")
+    assert !topics.contain("a/foo") && !topics.contain("a/foo-bar/x.md") && !topics.cover("a")
+}

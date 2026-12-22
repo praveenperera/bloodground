@@ -1,0 +1,7 @@
+/// Solves the ordered Zeckendorf game and explains its opening replies
+Package {
+    name: "zeckendorf"
+    version: "0.1.0"
+    src: "src"
+    entry: "zeckendorf.main"
+}

@@ -1,0 +1,6 @@
+/// `blood-research-index`: generates and checks the research repo's `INDEX.md`
+Package {
+    name: "blood-research-index"
+    src: "src"
+    entry: "research_index.main"
+}

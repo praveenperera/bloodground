@@ -1,0 +1,105 @@
+/// The Git repository being indexed: its tracked files and what is on disk
+namespace research_index
+
+/// Why a run stopped before it could judge the repository
+pub enum Fault {
+    /// Git could not run, or answered with a failure
+    Git { command: str, detail: str },
+    /// A file could not be read or written
+    Io { error: std.sys.IoError },
+    /// `what` holds bytes that are not UTF-8
+    NotUtf8 { what: str },
+}
+
+pub fn Fault.message(f: Fault) -> str {
+    match f {
+        .Git { command, detail } => "git $command: $detail",
+        .Io { error } => "$error",
+        .NotUtf8 { what } => "$what: not valid UTF-8",
+    }
+}
+
+/// A working tree with its tracked files in `git ls-files` order
+pub struct Repo {
+    pub root: str,
+    pub files: Vec<str>,
+}
+
+/// Finds the repository around `dir` (the current directory when empty) and lists its tracked files
+pub fn Repo.open(dir: str) -> Repo needs { std.sys.Process } fails { Fault } {
+    let top = git(dir, ["rev-parse", "--show-toplevel"])?
+    if !top.ends_with("\n") { fail .Git { command: "rev-parse", detail: "no path in the answer" } }
+    let root = top[..top.len() - 1].clone()
+    // a carriage return in a name turns into a newline, as it does for Python
+    let listing = universal_newlines(git(root, ["ls-files", "-z"])?)
+    Repo { root, files: [f.clone() for f in listing.split("\0") if !f.is_empty()] }
+}
+
+/// The topics among the tracked READMEs
+pub fn Repo.topics(r: Repo) -> Topics needs { std.sys.Fs } fails { Fault } {
+    let found: Vec<Topic> = []
+    for f in r.files {
+        let .Some(dir) = readme_dir(f) else { continue }
+        // bad UTF-8 in a README turns into U+FFFD instead of stopping the run
+        let text = std.text.from_utf8_lossy(read_file(r.at(f))?)
+        if parse_readme(universal_newlines(text)) is .Some(header) {
+            found.push(Topic { path: dir, header: header.clone() })
+        }
+    }
+    Topics.from_candidates(move found)
+}
+
+/// Every broken layout rule
+pub fn Repo.problems(r: Repo, topics: Topics) -> Vec<Problem> needs { std.sys.Fs } {
+    check_layout(r.files, topics) { f => stat_size(r.at(f)) ?? 0 }
+}
+
+/// The current `INDEX.md`, or an empty string when nothing readable stands there
+pub fn Repo.read_index(r: Repo) -> str needs { std.sys.Fs } fails { Fault } {
+    let path = r.at("INDEX.md")
+    if stat_size(path) is .None { return "" }
+    let bytes = read_file(path)?
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .NotUtf8 { what: path } }
+    universal_newlines(text)
+}
+
+/// Replaces the content of `INDEX.md` in place, through a symlink if there is one
+pub fn Repo.write_index(r: Repo, text: str) needs { std.sys.Fs } fails { Fault } {
+    let path = r.at("INDEX.md")
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { error: std.sys.io(kind, path) },
+    }
+}
+
+priv fn Repo.at(r: Repo, file: str) -> str { "${r.root}/$file" }
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail .Io { error: std.sys.io(kind, path) } }
+}
+
+/// The size of what `path` resolves to, or `None` when it is missing or out of reach
+priv fn stat_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.len)
+}
+
+/// Runs Git in `dir` (the current directory when empty) and returns its output
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Fault } {
+    let command = std.text.join(args, " ")
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    let out = std.sys.run_bytes(cmd, 0) catch {
+        std.sys.IoError { kind, .. } => fail .Git { command, detail: kind.message() },
+    }
+    if out.truncated { fail .Git { command, detail: "too much output" } }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        let said = strip(std.text.from_utf8_lossy(out.stderr))
+        fail .Git { command, detail: if said.is_empty() { "${out.status}" } else { said.clone() } }
+    }
+    std.text.from_utf8_slice(out.stdout) catch { std.Malformed { .. } => fail .NotUtf8 { what: "git $command output" } }
+}

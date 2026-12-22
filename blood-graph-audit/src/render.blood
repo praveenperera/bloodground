@@ -1,0 +1,116 @@
+/// The JSON report.
+namespace blood_graph_audit
+
+/// Pretty JSON ending in a newline. Names and sets are sorted by text.
+pub fn Report.to_json(report: Report, system: System) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_u64("reached", report.reached)
+        w.field_u64("classes", report.classes)
+        w.field_str("status", report.status().name())
+        match report.outcome {
+            .Incomplete { gap, confirmed, reached } => {
+                w.field_bool("input_complete", gap == .CapHit)
+                w.field_bool("cap_hit", gap != .PartialInput)
+                w.key("reached_search")
+                put_verdict(mut w, system, reached)
+                w.key("confirmed_findings")
+                put_findings(mut w, system, confirmed)
+            }
+            .Complete { findings, full, reduced } => {
+                w.key("full_search")
+                put_verdict(mut w, system, full)
+                w.key("reduced_search")
+                put_verdict(mut w, system, reduced)
+                w.field_bool("hidden_violation", full is .Violated(_) && reduced is .Holds)
+                w.key("findings")
+                put_findings(mut w, system, findings)
+            }
+        }
+    }
+    let compact = w.finish()
+    let text = std.json.format_pretty(compact) ?? compact
+    text.push("\n")
+    text
+}
+
+pub fn Status.name(status: Status) -> str {
+    match status {
+        .SoundWithinBound => "SoundWithinBound",
+        .Unsafe => "Unsafe",
+        .Incomplete => "Incomplete",
+    }
+}
+
+pub fn Reason.name(reason: Reason) -> str {
+    match reason {
+        .Invariant => "Invariant",
+        .Deadlock => "Deadlock",
+        .Successors => "Successors",
+        .EnabledActions => "EnabledActions",
+        .ActionTargets => "ActionTargets",
+    }
+}
+
+priv fn put_verdict(mut w: std.json.Writer, system: System, verdict: Verdict) {
+    w.object { w =>
+        match verdict {
+            .Holds => w.field_str("invariant", "Holds"),
+            .Violated { path } => {
+                w.field_str("invariant", "Violated")
+                put_path(mut w, system, path)
+            }
+        }
+    }
+}
+
+priv fn put_path(mut w: std.json.Writer, system: System, path: Vec<StateId>) {
+    w.field_array("path") { w =>
+        for state in path { w.str(system.names[state.index]) }
+    }
+}
+
+priv fn put_findings(mut w: std.json.Writer, system: System, findings: Vec<Finding>) {
+    w.array { w =>
+        for finding in findings {
+            w.object { w =>
+                w.field_str("class", system.names[finding.class.index])
+                w.field_array("reasons") { w =>
+                    for reason in finding.reasons { w.str(reason.name()) }
+                }
+                w.key("left")
+                put_witness(mut w, system, finding.left)
+                w.key("right")
+                put_witness(mut w, system, finding.right)
+            }
+        }
+    }
+}
+
+priv fn put_witness(mut w: std.json.Writer, system: System, witness: Witness) {
+    w.object { w =>
+        put_path(mut w, system, witness.path)
+        w.field_bool("holds", witness.seen.holds)
+        w.field_bool("deadlock", witness.seen.deadlock())
+        w.key("successor_classes")
+        let classes = [system.names[class.index].clone() for class in witness.seen.successors]
+        classes.sort()
+        w.array { w =>
+            for class in classes { w.str(class) }
+        }
+        w.field_array("enabled_actions") { w =>
+            for action in witness.seen.enabled { w.str(system.actions[action.index]) }
+        }
+        w.key("action_targets")
+        let targets = [(system.actions[t.action.index].clone(), system.names[t.class.index].clone()) for t in witness.seen.targets]
+        targets.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+        w.array { w =>
+            for target in targets {
+                w.array { w =>
+                    w.str(target.0)
+                    w.str(target.1)
+                }
+            }
+        }
+    }
+}

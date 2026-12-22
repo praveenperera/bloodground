@@ -1,0 +1,114 @@
+namespace speaker_diff
+
+/// Two recording IDs the user says are the same recording.
+@derive(Eq, Show)
+pub struct IdMap {
+    pub reference: str
+    pub hypothesis: str
+}
+
+/// How the user resolves recording IDs that don't line up on their own.
+@derive(Default)
+pub struct PairRules {
+    pub maps: Vec<IdMap>
+    /// Recordings the reference file leaves out because nobody speaks
+    pub silent_reference: Vec<str>
+    /// Recordings the hypothesis file leaves out because it found no speech
+    pub silent_hypothesis: Vec<str>
+}
+
+/// One recording to compare.
+pub enum Pair {
+    Both { reference: Recording, hypothesis: Recording }
+    SilentReference(Recording)
+    SilentHypothesis(Recording)
+}
+
+/// Why the recordings could not be paired.
+@derive(Eq, Show)
+pub enum PairError {
+    /// A rule names an ID its file doesn't have
+    UnknownId { option: str, id: str, side: str }
+    /// Two rules use the same ID
+    UsedTwice { id: str, side: str }
+    /// Recordings with no partner and no rule
+    Unpaired { reference: Vec<str>, hypothesis: Vec<str> }
+}
+
+/// Explains the failure and how to fix it.
+pub fn PairError.message(e: PairError) -> str {
+    match e {
+        .UnknownId { option, id, side } => "$option names recording '$id', but the $side file has no such recording",
+        .UsedTwice { id, side } => "more than one option covers $side recording '$id'",
+        .Unpaired { reference, hypothesis } => {
+            let text = "recording IDs don't match"
+            for id in reference { text.push("\n  only in the reference: $id") }
+            for id in hypothesis { text.push("\n  only in the hypothesis: $id") }
+            text.push("\nuse --map REF_ID HYP_ID if two IDs are the same recording")
+            text.push("\nuse --silent-hypothesis ID or --silent-reference ID if one file left out a silent recording")
+            text
+        },
+    }
+}
+
+/// Pairs every recording exactly once: by rule first, then by equal ID.
+///
+/// Nothing is guessed. Any recording left over is an error, even when each file has only one.
+pub fn pair_recordings(move reference: Vec<Recording>, move hypothesis: Vec<Recording>, rules: PairRules) -> Vec<Pair> fails { PairError } {
+    let left = Shelf.new(move reference, "reference")
+    let right = Shelf.new(move hypothesis, "hypothesis")
+    let pairs: Vec<Pair> = []
+    for map in rules.maps {
+        let a = left.take_named("--map", map.reference)?
+        let b = right.take_named("--map", map.hypothesis)?
+        pairs.push(.Both { reference: a, hypothesis: b })
+    }
+    for id in rules.silent_hypothesis { pairs.push(.SilentHypothesis(left.take_named("--silent-hypothesis", id)?)) }
+    for id in rules.silent_reference { pairs.push(.SilentReference(right.take_named("--silent-reference", id)?)) }
+    let lonely: Vec<str> = []
+    for id in left.remaining() {
+        if right.take(id) is .Some(other) {
+            if left.take(id) is .Some(own) { pairs.push(.Both { reference: own, hypothesis: other }) }
+        } else {
+            lonely.push(id.clone())
+        }
+    }
+    let extra = right.remaining()
+    if !lonely.is_empty() || !extra.is_empty() { fail .Unpaired { reference: lonely, hypothesis: extra } }
+    pairs
+}
+
+/// Recordings of one file that have not been paired yet.
+priv struct Shelf {
+    side: str
+    slots: Vec<Option<Recording>>
+    index: Map<str, u64>
+    order: Vec<str>
+}
+
+priv fn Shelf.new(move recordings: Vec<Recording>, side: str) -> Shelf {
+    let shelf = Shelf { side: side.clone(), slots: [], index: Map.new(), order: [] }
+    for recording in move recordings {
+        shelf.index.insert(recording.id.clone(), shelf.slots.len())
+        shelf.order.push(recording.id.clone())
+        shelf.slots.push(.Some(move recording))
+    }
+    shelf
+}
+
+priv fn Shelf.take(mut shelf: Shelf, id: str) -> Option<Recording> {
+    let slot = shelf.index.get_cloned(id)?
+    std.mem.replace(mut shelf.slots[slot], .None)
+}
+
+priv fn Shelf.take_named(mut shelf: Shelf, option: str, id: str) -> Recording fails { PairError } {
+    if !shelf.index.contains(id) {
+        fail .UnknownId { option: option.clone(), id: id.clone(), side: shelf.side.clone() }
+    }
+    let .Some(recording) = shelf.take(id) else { fail .UsedTwice { id: id.clone(), side: shelf.side.clone() } }
+    recording
+}
+
+priv fn Shelf.remaining(shelf: Shelf) -> Vec<str> {
+    [shelf.order[i].clone() for i in 0..shelf.order.len() if shelf.slots[i].is_some()]
+}
